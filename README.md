@@ -1,0 +1,140 @@
+# Quantum Resilient Hybrid Onion Layered Blockchain Application
+
+**[Veysel Güzelsöz](https://github.com/IllestAlive)** · Master's thesis · 2026<br>
+MSc in Applied Computer Science · Computer Engineering specialisation<br>
+Wrocław University of Science and Technology · Supervised by Prof. Michał Kędziora
+
+I designed and implemented a permissioned blockchain and a multi-process onion routing network from the ground up in Rust. **The blockchain serves as the network's key directory.** When a relay changes its encryption keys, it signs a new registration with its existing identity. Once the update enters a block, senders can use the new keys to build routes.
+
+![A relay registers its keys on the ledger. The sender reads the registry and builds a seven-layer onion. Nodes three and six use ML-KEM-768. Each TCP node removes one layer until the exit recovers the message.](figures/circuit.png)
+
+[Architecture](#architecture) · [Live reconfiguration](#live-reconfiguration) · [Exit placement](#exit-placement) · [Network measurements](#network-measurements) · [Security model](#security-model) · [Citation](#citation)
+
+## Research question
+
+How much does it cost to introduce post-quantum protection into an onion network, and **where along the route does that protection matter most?**
+
+Consider the last link in the diagram. By the time a packet reaches it, the first six nodes have removed their layers. An observer recording only that link sees a packet protected by the exit's layer alone. The two earlier post-quantum layers are already gone.
+
+In the [seven-hop comparison](#exit-placement), changing just the exit brought post-quantum protection to that last link. The measured cost was **40.4% more bytes** in the demo packet and **12.6% more processing time** in the routing benchmark.
+
+## Architecture
+
+### From a signed registration to a delivered message
+
+1. **Register.** Each relay publishes its address, encryption keys, cryptographic role and long-term verification key. A signed registration binds these fields together. The ledger checks that later updates preserve the original signing identity.
+2. **Commit.** Validators take turns proposing blocks under round-robin Proof of Authority. Each block header commits to the previous block and a SHA-256 Merkle root over its transactions.
+3. **Build.** The sender queries a bootstrap node for the ledger's relay directory, orders relays by ID and wraps the message from exit to entry. Every intermediate layer contains the next address and the remaining encrypted packet.
+4. **Forward.** Independent Rust processes communicate over TCP. Each relay authenticates and removes its layer, reads the next address and forwards the rest. The exit recovers the plaintext and broadcasts a hash of the message.
+5. **Audit.** A verifier can check a transaction's inclusion against a block's Merkle root. A proof can establish that a relay registration was included in a block. It cannot establish that a recipient received a message.
+
+<details>
+<summary><strong>What goes on the blockchain?</strong></summary>
+
+| Record | Contents | Authentication |
+| --- | --- | --- |
+| Relay registration | Identity, address, role and public keys | Both identity signatures, with continuity checks on updates |
+| Optional circuit record | Ordered relay IDs, creator and post-quantum hop count | Both signatures from the registered creator |
+| Optional message record | Content hash, circuit ID, sender ID and timestamp | No individual sender signature |
+
+The normal send operation forwards the onion over TCP. It does not automatically write the circuit or message record to the ledger. Publishing a circuit record makes the relay order visible to ledger readers.
+
+</details>
+
+### Two uses of hybrid cryptography
+
+**Ledger signatures.** Blocks, registrations and circuit records use ECDSA over secp256k1 together with ML-DSA-65. Verification requires both signatures to pass.
+
+**Layer encryption.** Each hop has its own key establishment mode. The sender derives a key with HKDF-SHA-256 and uses AES-256-GCM to encrypt and authenticate the layer.
+
+| Hop mode | How the sender establishes key material |
+| --- | --- |
+| Classical | An ephemeral X25519 exchange with the relay's public key |
+| Post-quantum | ML-KEM-768 encapsulation to the relay |
+| Hybrid | Both mechanisms, with the ephemeral public key and ML-KEM ciphertext bound into key derivation |
+
+I implemented the ledger, state transitions, cryptographic composition, packet formats, network protocol and verification tools. The underlying primitives come from established libraries, including RustCrypto and Open Quantum Safe. Tokio runs the asynchronous network. A command-line client and live dashboard expose registration, block production, messaging and proof verification.
+
+## Live reconfiguration
+
+A relay keeps its signing identity when it rotates its onion encryption keys. When an operator changes the threat level, relays whose roles change generate new encryption keys and submit signed updates. Repeating the same setting leaves the keys in place.
+
+Here is how the policy places post-quantum layers on a route through node IDs 0 to 6. Positions count from 1 at the entry.
+
+| Threat level | Post-quantum assignment | Positions using ML-KEM-768 |
+| --- | --- | --- |
+| Low | Every fourth node | 4 |
+| Medium | Every third node | 3, 6 |
+| High | Every second node | 2, 4, 6 |
+| Critical | Every node | 1 through 7 |
+
+**A live check with three processes** followed Medium → Critical → Low → Medium. The number of post-quantum relays changed from **1 → 3 → 0 → 1**. A tagged message reached the exit at each setting. With just three nodes, the Low policy never reaches a fourth position. This is why the actual route matters more than the policy label.
+
+Critical uses ML-KEM at every node. The all-hybrid profile evaluated below runs both key establishment mechanisms at each hop in a separate in-process experiment.
+
+## Exit placement
+
+I compared three seven-hop circuits. The first two differ at exactly one position, the exit.
+
+![The selective route uses ML-KEM at positions 3 and 6. The exit-hardened route adds position 7. The all-hybrid route uses both mechanisms at every hop. The corresponding onions are 2,619, 3,677 and 8,133 bytes.](figures/profiles.png)
+
+| Profile | Onion size | Route time | 95% confidence interval |
+| --- | ---: | ---: | ---: |
+| Selective | 2,619 B | 483.1 µs | 480.5–486.5 µs |
+| Exit-hardened | 3,677 B | 543.8 µs | 542.7–545.1 µs |
+| All-hybrid | 8,133 B | 1,009.3 µs | 1,000.7–1,022.6 µs |
+
+**Changing the exit added 1,058 bytes and about 61 µs of processing.** Using both mechanisms at every hop more than doubled the processing time of the selective route.
+
+The columns come from two experiments. I measured binary onion sizes with a 41-byte message in the demonstration and timed wrapping and peeling a 256-byte payload in process with Criterion. The sizes exclude network addresses and transport framing. The timings exclude TCP.
+
+<details>
+<summary><strong>Component and ledger measurements</strong></summary>
+
+| Operation | Estimate |
+| --- | ---: |
+| ML-KEM-768 encapsulation | 23.75 µs |
+| Ephemeral X25519 exchange | 30.59 µs |
+| Hybrid signing, 256 bytes | 281.7 µs |
+| Hybrid verification, 256 bytes | 96.0 µs |
+| Create and sign a block with 100 pending registrations | 6.69 ms |
+| Verify a Merkle inclusion proof in a 1,000-leaf tree | 2.30 µs |
+
+On this host, a single ML-KEM encapsulation took less time than the measured ephemeral X25519 exchange. The larger onion still had to carry the ML-KEM ciphertext. These operations cover only part of the work at a hop.
+
+The measurements used an Apple M4 with 16 GB RAM, macOS, Rust 1.94.0, release optimisation and link-time optimisation. Criterion 0.5 produced the bootstrap confidence intervals for the route comparison.
+
+</details>
+
+## Network measurements
+
+I ran each node as a separate operating-system process on the same Apple M4. After all relays registered, I sent 40 uniquely tagged messages in sequence per configuration. The ledger continued producing blocks every five seconds.
+
+![Measured localhost TCP latency for 40 sends on each route. The three-node median was 0.52 ms with a range of 0.35 to 1.00 ms. The seven-node median was 1.73 ms with a range of 1.42 to 2.13 ms.](figures/latency.png)
+
+The **three-node median was 0.52 ms** across two TCP links. The **seven-node median was 1.73 ms** across six. Both routes used the Medium policy.
+
+An external process timestamped log arrivals from entry receipt to exit delivery. This interval includes forwarding and layer removal. It excludes route discovery, client-side wrapping and the client-to-entry connection. These are loopback measurements on one machine. They do not predict wide-area latency.
+
+The test suite passed on macOS ARM64 and Linux x86-64. It covered circuit construction, message recovery, signature checks, Merkle proofs and key rotation, including rejection of an attempt to replace a registered signing identity.
+
+## Security model
+
+The thesis considers an observer who records traffic at one point today and may gain access to a quantum computer later. The analysis asks which layers still surround the payload at that observation point. It also examines ledger integrity when one component of a hybrid signature can no longer be trusted.
+
+- **Confidentiality.** The exit sees plaintext. Protection on the final link depends on the final layer. Static relay keys provide no forward secrecy against later compromise.
+- **Independence.** The thesis's multi-layer probability bound assumes a bounded attacker and independent failures. Several layers can share the same library and algorithm. Counting post-quantum hops alone cannot establish a security level.
+- **Metadata.** The prototype uses deterministic paths and has no padding, mixing or cover traffic. It makes no general claim of resistance to traffic analysis.
+- **Trust.** The ledger runs in memory with one proposer per turn and no Byzantine quorum guarantee. The prototype assumes trusted bootstrap and administration. Threat-level announcements are unauthenticated even though the resulting registrations are signed.
+
+**Future work** includes authenticating policy changes, strengthening validator identity checks, introducing short-lived relay keys and measuring the network across geographically separated hosts.
+
+## Citation
+
+Güzelsöz, Veysel (2026). *Quantum Resilient Hybrid Onion Layered Blockchain Application*. Master's thesis in Applied Computer Science, Wrocław University of Science and Technology.
+
+[Machine-readable citation](CITATION.cff) · [Author profile](https://github.com/IllestAlive)
+
+This public overview contains the system design and selected results. The implementation and full thesis manuscript remain private.
+
+© 2026 Veysel Güzelsöz. All rights reserved.
