@@ -8,7 +8,7 @@ I designed and implemented a permissioned blockchain and a multi-process onion r
 
 ![A relay registers its keys on the ledger. The sender reads the registry and builds a seven-layer onion. Nodes three and six use ML-KEM-768. Each TCP node removes one layer until the exit recovers the message.](figures/circuit.png)
 
-[Run the prototype](#run-the-prototype) · [Architecture](#architecture) · [Live reconfiguration](#live-reconfiguration) · [Exit placement](#exit-placement) · [Network measurements](#network-measurements) · [Security model](#security-model) · [Citation](#citation)
+[Run the prototype](#run-the-prototype) · [Architecture](#architecture) · [Live reconfiguration](#live-reconfiguration) · [Exit placement](#exit-placement) · [Network measurements](#network-measurements) · [Security model](#security-model) · [Citation](#citation) · [Copyright](COPYRIGHT.md)
 
 ## Research question
 
@@ -180,4 +180,4 @@ Güzelsöz, Veysel (2026). *Quantum Resilient Hybrid Onion Layered Blockchain Ap
 
 The source code, tests and benchmark harnesses accompany this research overview. The full thesis manuscript remains private. No open-source license is granted for this release. Third-party dependencies retain their own licenses.
 
-© 2026 Veysel Güzelsöz. All rights reserved.
+[© 2026 Veysel Güzelsöz. All rights reserved.](COPYRIGHT.md)
