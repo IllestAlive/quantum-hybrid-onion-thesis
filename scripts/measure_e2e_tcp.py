@@ -29,6 +29,7 @@ import time
 BIN = os.path.join(os.path.dirname(__file__), "..", "target", "release", "quantum-hybrid-onion")
 OUT_DIR = os.path.join(os.path.dirname(__file__), "..", "evaluation_results")
 
+RE_PROGRESS = re.compile(r"Node (\d+): (height=\d+ expected_block=\d+ policy_sequence=\d+)$")
 RE_FORWARD = re.compile(r"Node (\d+): received onion forward")
 RE_DELIVER = re.compile(r"Node (\d+): .* message delivered .*hash=")
 
@@ -52,6 +53,7 @@ class NodeProc:
         self.ready = threading.Event()
         self.stdout_thread = threading.Thread(target=self._stdout, daemon=True)
         self.stdout_thread.start()
+        self.progress = "no state reported"
         self.events = []           # (t_ns, kind, line)
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self._reader, daemon=True)
@@ -72,6 +74,11 @@ class NodeProc:
         for raw in self.proc.stderr:
             t = time.monotonic_ns()
             line = raw.decode("utf-8", "replace").rstrip()
+            progress = RE_PROGRESS.search(line)
+            if progress and int(progress[1]) == self.node_id:
+                with self.lock:
+                    self.progress = progress[2]
+                continue
             kind = None
             if RE_FORWARD.search(line):
                 kind = "forward"

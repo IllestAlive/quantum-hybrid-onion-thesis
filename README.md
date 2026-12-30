@@ -221,6 +221,14 @@ KEY_HASH='<relay 1 signing key fingerprint>'
 
 The command queues a grant. Once the dashboard shows two validators, nodes 0 and 1 take turns. Leave the grant out to keep one proposer.
 
+### Local network limits
+
+The prototype allows 64 active inbound TCP connections per node and 32 outbound connections per process. TCP connections and the local operator socket have a two-second connect deadline. Each frame read or write gets five seconds, including the length prefix. Bootstrap and recovery keep their shorter two-second limit for the entire request.
+
+A TCP frame can carry up to 16 MiB. Inbound handlers share a 64 MiB budget based on the declared payload lengths. Up to four writers can serialize frames concurrently. These limits cover network buffers. Decoded objects and the in-memory ledger use additional memory. A full chain snapshot must still fit in one frame.
+
+If a local command times out waiting for acknowledgement, check the node’s current state before retrying. The operator may already have applied it.
+
 ### Automated checks
 
 [GitHub Actions](.github/workflows/ci.yml) runs on pushes to `main` and on pull requests. To reproduce the checks locally on Linux or macOS, run these commands from the repository root.
@@ -233,7 +241,7 @@ cargo build --release --locked --bin quantum-hybrid-onion
 python3 tests/network_smoke.py
 ```
 
-The [network test](tests/network_smoke.py) checks the private socket requirement, rejected joins, policy changes, late registration and message delivery. It uses three loopback ports beginning at 24120. Set `QHO_TEST_PORT` to change the first port.
+The [network test](tests/network_smoke.py) checks the private socket requirement, rejected joins, policy changes, late registration, message delivery, validator admission and recovery from incomplete TCP and operator requests. On failure it reports each node’s last observed height, expected block and policy sequence. It uses three loopback ports beginning at 24120. Set `QHO_TEST_PORT` to change the first port.
 
 ### Run the TCP experiment
 

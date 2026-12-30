@@ -7,9 +7,11 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, RwLock};
+use tokio::time::timeout;
 
 use super::auth::PolicyUpdate;
 use super::node_process::{apply_policy, NodeState};
+use super::protocol::{CONNECT_TIMEOUT, IO_TIMEOUT};
 use super::PeerManager;
 use crate::blockchain::ThreatLevel;
 use crate::crypto::hybrid_sig::HybridSigningKey;
@@ -32,13 +34,23 @@ fn check_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
 
 const GRANT_VALIDATOR: u8 = 5;
 
-pub async fn grant_validator(path: &Path, node_id: u64, key_hash: [u8; 32]) -> io::Result<u64> {
-    let mut stream = UnixStream::connect(path).await?;
+async fn request(path: &Path, bytes: &[u8]) -> io::Result<u64> {
+    let mut stream = timeout(CONNECT_TIMEOUT, UnixStream::connect(path)).await??;
     check_peer(&stream, local_uid()?)?;
-    stream.write_u8(GRANT_VALIDATOR).await?;
-    stream.write_u64(node_id).await?;
-    stream.write_all(&key_hash).await?;
-    match stream.read_u64().await? {
+    timeout(IO_TIMEOUT, stream.write_all(bytes)).await??;
+    timeout(IO_TIMEOUT, stream.read_u64()).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "No acknowledgement. Check node state before retrying.",
+        )
+    })?
+}
+
+pub async fn grant_validator(path: &Path, node_id: u64, key_hash: [u8; 32]) -> io::Result<u64> {
+    let mut command = vec![GRANT_VALIDATOR];
+    command.extend_from_slice(&node_id.to_be_bytes());
+    command.extend_from_slice(&key_hash);
+    match request(path, &command).await? {
         0 => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Grant rejected. Check the registered signing key and validator list.",
@@ -48,16 +60,46 @@ pub async fn grant_validator(path: &Path, node_id: u64, key_hash: [u8; 32]) -> i
 }
 
 pub async fn submit(path: &Path, level: ThreatLevel) -> io::Result<u64> {
-    let mut stream = UnixStream::connect(path).await?;
-    check_peer(&stream, local_uid()?)?;
     let code = match level {
         ThreatLevel::Low => 1,
         ThreatLevel::Medium => 2,
         ThreatLevel::High => 3,
         ThreatLevel::Critical => 4,
     };
-    stream.write_u8(code).await?;
-    stream.read_u64().await
+    request(path, &[code]).await
+}
+
+enum Command {
+    Grant(u64, [u8; 32]),
+    Policy(ThreatLevel),
+}
+
+async fn read_command(stream: &mut UnixStream) -> io::Result<Command> {
+    match stream.read_u8().await? {
+        GRANT_VALIDATOR => {
+            let id = stream.read_u64().await?;
+            let mut hash = [0; 32];
+            stream.read_exact(&mut hash).await?;
+            Ok(Command::Grant(id, hash))
+        }
+        1 => Ok(Command::Policy(ThreatLevel::Low)),
+        2 => Ok(Command::Policy(ThreatLevel::Medium)),
+        3 => Ok(Command::Policy(ThreatLevel::High)),
+        4 => Ok(Command::Policy(ThreatLevel::Critical)),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Unknown admin command",
+        )),
+    }
+}
+
+async fn acknowledge(stream: &mut UnixStream, sequence: u64) {
+    if !matches!(
+        timeout(IO_TIMEOUT, stream.write_u64(sequence)).await,
+        Ok(Ok(()))
+    ) {
+        log::warn!("Could not acknowledge admin command at sequence {sequence}");
+    }
 }
 
 pub(super) fn serve(
@@ -83,15 +125,9 @@ pub(super) fn serve(
             if check_peer(&stream, uid).is_err() {
                 continue;
             }
-            let level = match stream.read_u8().await {
-                Ok(GRANT_VALIDATOR) => {
-                    let Ok(node_id) = stream.read_u64().await else {
-                        continue;
-                    };
-                    let mut hash = [0; 32];
-                    if stream.read_exact(&mut hash).await.is_err() {
-                        continue;
-                    }
+            // Bound socket I/O only. Never cancel an accepted policy halfway through.
+            let level = match timeout(IO_TIMEOUT, read_command(&mut stream)).await {
+                Ok(Ok(Command::Grant(node_id, hash))) => {
                     let result = state
                         .lock()
                         .await
@@ -102,14 +138,18 @@ pub(super) fn serve(
                         log::warn!("Rejected validator grant: {e}");
                         0
                     });
-                    let _ = stream.write_u64(sequence).await;
+                    acknowledge(&mut stream, sequence).await;
                     continue;
                 }
-                Ok(1) => ThreatLevel::Low,
-                Ok(2) => ThreatLevel::Medium,
-                Ok(3) => ThreatLevel::High,
-                Ok(4) => ThreatLevel::Critical,
-                _ => continue,
+                Ok(Ok(Command::Policy(level))) => level,
+                Ok(Err(err)) => {
+                    log::warn!("Invalid admin command: {err}");
+                    continue;
+                }
+                Err(_) => {
+                    log::warn!("Admin command read timed out");
+                    continue;
+                }
             };
             let issued = {
                 let s = state.lock().await;
@@ -120,7 +160,7 @@ pub(super) fn serve(
                     let sequence = update.sequence;
                     match apply_policy(update, &state, &peers, &onion, &key).await {
                         Ok(()) => {
-                            let _ = stream.write_u64(sequence).await;
+                            acknowledge(&mut stream, sequence).await;
                         }
                         Err(e) => log::error!("Policy update failed: {e}"),
                     }

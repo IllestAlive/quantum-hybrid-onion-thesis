@@ -2,7 +2,6 @@
 //! by the caller, never inferred from a reply on the connection being checked.
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
-use tokio::net::TcpStream;
 
 use crate::blockchain::block::BlockHash;
 use crate::blockchain::state::RegisteredNodeInfo;
@@ -11,14 +10,14 @@ use crate::crypto::hybrid_sig::{
     hybrid_verify, HybridSignature, HybridSigningKey, HybridVerifyingKey,
 };
 use crate::error::NetworkError;
-use crate::network::protocol::{read_message, write_message, NetMessage};
+use crate::network::protocol::{connect, read_message, write_message, NetMessage};
 
 fn invalid(reason: &str) -> NetworkError {
     NetworkError::ProtocolError(reason.into())
 }
 
 fn encode(body: impl Serialize) -> Result<Vec<u8>, NetworkError> {
-    serde_json::to_vec(&body).map_err(|e| NetworkError::SerializationError(e.to_string()))
+    super::protocol::encode_json(&body)
 }
 
 fn sign(key: &HybridSigningKey, body: &[u8]) -> Result<Vec<u8>, NetworkError> {
@@ -214,18 +213,18 @@ pub(crate) async fn request(
     pin: BlockHash,
     query: Query,
 ) -> Result<Answer, NetworkError> {
-    let mut stream = TcpStream::connect(addr).await?;
+    let mut connection = connect(addr).await?;
     let mut nonce = [0; 32];
     OsRng.fill_bytes(&mut nonce);
     write_message(
-        &mut stream,
+        &mut connection.stream,
         &NetMessage::SeedQuery {
             nonce,
             query: query.clone(),
         },
     )
     .await?;
-    match read_message(&mut stream).await? {
+    match read_message(&mut connection.stream).await? {
         Some(NetMessage::SeedReply(reply)) => reply.open(pin, nonce, &query),
         _ => Err(invalid("Expected a signed bootstrap response")),
     }

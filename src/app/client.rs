@@ -6,15 +6,13 @@
 //! cargo run --bin quantum-hybrid-onion -- send --connect 127.0.0.1:9000 --genesis-hash <PIN>
 //! ```
 
-use tokio::net::TcpStream;
-
 use crate::blockchain::state::RegisteredNodeInfo;
 use crate::crypto::classical::ClassicalPublicKey;
 use crate::crypto::hybrid::{encrypt_classical, encrypt_hybrid, encrypt_pqc, EncryptedLayer};
 use crate::crypto::pqc::PqcPublicKey;
 use crate::network::auth::{request, Answer, Query};
 use crate::network::node_process::encode_onion_layer;
-use crate::network::protocol::{write_message, NetMessage};
+use crate::network::protocol::{connect, write_message, NetMessage};
 use crate::onion::node::NodeCryptoTypeTag;
 
 /// Errors returned by the messaging client.
@@ -129,12 +127,12 @@ impl MessagingClient {
         let onion_len = onion_bytes.len();
 
         // Ship to entry node.
-        let mut stream = TcpStream::connect(&entry_addr).await?;
+        let mut connection = connect(&entry_addr).await?;
         let msg = NetMessage::OnionForward {
             data: onion_bytes,
             next_hop: String::new(),
         };
-        write_message(&mut stream, &msg).await?;
+        write_message(&mut connection.stream, &msg).await?;
 
         Ok(CircuitSendResult {
             discovered_nodes: node_count,

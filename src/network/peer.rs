@@ -7,11 +7,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 
 use crate::error::NetworkError;
-use crate::network::protocol::{write_message, NetMessage};
+use crate::network::protocol::{connect, write_message, NetMessage};
 use crate::onion::node::NodeId;
 
 /// Information about a connected peer.
@@ -74,20 +73,11 @@ impl PeerManager {
     /// Opens a fresh TCP connection for each send (stateless approach,
     /// simpler than maintaining persistent connections for a localhost demo).
     pub async fn send_to(&self, node_id: NodeId, msg: &NetMessage) -> Result<(), NetworkError> {
-        let peers = self.peers.read().await;
-        let peer = peers
-            .get(&node_id)
+        let addr = self
+            .peer_addr(node_id)
+            .await
             .ok_or(NetworkError::PeerNotFound(node_id))?;
-
-        let mut stream = TcpStream::connect(&peer.listen_addr).await.map_err(|e| {
-            NetworkError::ConnectionFailed(format!(
-                "Failed to connect to node {} at {}: {}",
-                node_id, peer.listen_addr, e
-            ))
-        })?;
-
-        write_message(&mut stream, msg).await?;
-        Ok(())
+        self.send_to_addr(&addr, msg).await
     }
 
     /// Broadcast a message to all known peers.
@@ -102,38 +92,19 @@ impl PeerManager {
         drop(peers); // release lock before network I/O
 
         for (peer_id, addr) in addrs {
-            match TcpStream::connect(&addr).await {
-                Ok(mut stream) => {
-                    if let Err(e) = write_message(&mut stream, msg).await {
-                        log::warn!(
-                            "Node {}: failed to send to peer {} at {}: {}",
-                            self.node_id,
-                            peer_id,
-                            addr,
-                            e
-                        );
-                    }
-                }
-                Err(e) => {
-                    log::warn!(
-                        "Node {}: failed to connect to peer {} at {}: {}",
-                        self.node_id,
-                        peer_id,
-                        addr,
-                        e
-                    );
-                }
+            if let Err(err) = self.send_to_addr(&addr, msg).await {
+                log::warn!(
+                    "Node {}: failed to send to peer {peer_id} at {addr}: {err}",
+                    self.node_id
+                );
             }
         }
     }
 
-    /// Send a message to a peer by address (for initial handshake before we know their node_id).
+    /// Send a message before the peer's ID is known.
     pub async fn send_to_addr(&self, addr: &str, msg: &NetMessage) -> Result<(), NetworkError> {
-        let mut stream = TcpStream::connect(addr).await.map_err(|e| {
-            NetworkError::ConnectionFailed(format!("Failed to connect to {}: {}", addr, e))
-        })?;
-        write_message(&mut stream, msg).await?;
-        Ok(())
+        let mut connection = connect(addr).await?;
+        write_message(&mut connection.stream, msg).await
     }
 
     /// Get the number of known peers.

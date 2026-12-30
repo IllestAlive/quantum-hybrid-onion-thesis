@@ -11,9 +11,13 @@
 //! - Chain synchronization
 //! - Onion message forwarding
 
+use std::{io, time::Duration};
+
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::timeout;
 
 use super::auth::{PolicyUpdate, Query, SeedReply};
 use crate::blockchain::block::Block;
@@ -62,68 +66,243 @@ pub enum NetMessage {
     SetThreatLevel(PolicyUpdate),
 }
 
-/// Write a length-prefixed JSON message to a TCP stream.
-///
-/// Wire format: `[4-byte big-endian length][JSON bytes]`
-pub async fn write_message(stream: &mut TcpStream, msg: &NetMessage) -> Result<(), NetworkError> {
-    let payload =
-        serde_json::to_vec(msg).map_err(|e| NetworkError::SerializationError(e.to_string()))?;
+pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const IO_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const MAX_INBOUND: usize = 64;
+static OUTBOUND: Semaphore = Semaphore::const_new(32);
 
-    let len = payload.len() as u32;
-    if len > MAX_MESSAGE_SIZE {
-        return Err(NetworkError::ProtocolError(format!(
-            "Message too large: {} bytes (max {})",
-            len, MAX_MESSAGE_SIZE
-        )));
-    }
+// A sender must be able to reply while it still holds the incoming frame.
+// Use independent budgets so full read buffers can't starve all writes.
+static READ_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
+static WRITERS: Semaphore = Semaphore::const_new(4);
 
-    stream
-        .write_all(&len.to_be_bytes())
-        .await
-        .map_err(NetworkError::Io)?;
-    stream.write_all(&payload).await.map_err(NetworkError::Io)?;
-    stream.flush().await.map_err(NetworkError::Io)?;
-
-    Ok(())
+pub(crate) struct Connection {
+    pub stream: TcpStream,
+    _slot: SemaphorePermit<'static>,
 }
 
-/// Read a length-prefixed JSON message from a TCP stream.
-///
-/// Returns `None` if the connection was closed cleanly (0 bytes read).
-pub async fn read_message(stream: &mut TcpStream) -> Result<Option<NetMessage>, NetworkError> {
-    // Read the 4-byte length prefix
-    let mut len_buf = [0u8; 4];
-    match stream.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(NetworkError::Io(e)),
-    }
-
-    let len = u32::from_be_bytes(len_buf);
-    if len > MAX_MESSAGE_SIZE {
-        return Err(NetworkError::ProtocolError(format!(
-            "Message too large: {} bytes (max {})",
-            len, MAX_MESSAGE_SIZE
-        )));
-    }
-
-    // Read the JSON payload
-    let mut payload = vec![0u8; len as usize];
-    stream
-        .read_exact(&mut payload)
+pub(crate) async fn connect(addr: &str) -> Result<Connection, NetworkError> {
+    let slot = OUTBOUND
+        .try_acquire()
+        .map_err(|_| NetworkError::Capacity("outgoing connections"))?;
+    let stream = timeout(CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
-        .map_err(NetworkError::Io)?;
+        .map_err(|_| NetworkError::Timeout("TCP connect"))??;
+    Ok(Connection {
+        stream,
+        _slot: slot,
+    })
+}
 
-    let msg: NetMessage = serde_json::from_slice(&payload)
+#[derive(Default)]
+struct FrameBuffer(Vec<u8>);
+
+impl io::Write for FrameBuffer {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > MAX_MESSAGE_SIZE as usize - self.0.len() {
+            return Err(io::Error::other("Message exceeds 16 MiB"));
+        }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+// Stop serialization at the frame limit, before allocating an oversized buffer.
+pub(super) fn encode_json(value: &impl Serialize) -> Result<Vec<u8>, NetworkError> {
+    let mut buf = FrameBuffer::default();
+    serde_json::to_writer(&mut buf, value)
         .map_err(|e| NetworkError::SerializationError(e.to_string()))?;
+    Ok(buf.0)
+}
 
-    Ok(Some(msg))
+/// A single deadline covers waiting for a writer, the prefix and the payload.
+/// Discard the connection after an error, as a partial frame may be on the wire.
+pub async fn write_message(
+    stream: &mut (impl AsyncWrite + Unpin),
+    msg: &NetMessage,
+) -> Result<(), NetworkError> {
+    timeout(IO_TIMEOUT, async {
+        let _slot = WRITERS.acquire().await.expect("writer pool stays open");
+        let payload = encode_json(msg)?;
+        stream.write_u32(payload.len() as u32).await?;
+        stream.write_all(&payload).await?;
+        stream.flush().await?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| NetworkError::Timeout("Frame write"))?
+}
+
+pub(super) struct Frame<'a> {
+    pub message: NetMessage,
+    // Charge the wire size until the handler finishes, even after decoding.
+    _bytes: SemaphorePermit<'a>,
+}
+
+async fn read_exact(
+    stream: &mut (impl AsyncRead + Unpin),
+    bytes: &mut [u8],
+    part: &str,
+) -> Result<(), NetworkError> {
+    match stream.read_exact(bytes).await {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(NetworkError::ProtocolError(
+            format!("Truncated frame {part}"),
+        )),
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn read_with_budget<'a>(
+    stream: &mut (impl AsyncRead + Unpin),
+    budget: &'a Semaphore,
+) -> Result<Option<Frame<'a>>, NetworkError> {
+    timeout(IO_TIMEOUT, async {
+        // Only EOF before the first byte is a clean disconnect.
+        let mut prefix = [0; 4];
+        let n = stream.read(&mut prefix).await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        read_exact(stream, &mut prefix[n..], "header").await?;
+        let len = u32::from_be_bytes(prefix);
+        if !(1..=MAX_MESSAGE_SIZE).contains(&len) {
+            return Err(NetworkError::ProtocolError(format!(
+                "Invalid frame length: {len}"
+            )));
+        }
+        let bytes = budget
+            .try_acquire_many(len)
+            .map_err(|_| NetworkError::Capacity("incoming frame bytes"))?;
+        let mut payload = vec![0; len as usize];
+        read_exact(stream, &mut payload, "payload").await?;
+        let message = serde_json::from_slice(&payload)
+            .map_err(|e| NetworkError::SerializationError(e.to_string()))?;
+        Ok(Some(Frame {
+            message,
+            _bytes: bytes,
+        }))
+    })
+    .await
+    .map_err(|_| NetworkError::Timeout("Frame read"))?
+}
+
+pub(super) async fn read_frame(
+    stream: &mut TcpStream,
+) -> Result<Option<Frame<'static>>, NetworkError> {
+    read_with_budget(stream, &READ_BYTES).await
+}
+
+/// Returns None only between complete frames. Drop the stream on any error.
+pub async fn read_message(stream: &mut TcpStream) -> Result<Option<NetMessage>, NetworkError> {
+    Ok(read_frame(stream).await?.map(|frame| frame.message))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn eof_is_clean_only_before_the_first_header_byte() {
+        let budget = Semaphore::new(8);
+        for n in 1..4 {
+            let header = 8u32.to_be_bytes();
+            let mut partial = &header[..n];
+            assert!(matches!(read_with_budget(&mut partial,&budget).await,
+                Err(NetworkError::ProtocolError(err)) if err.contains("header")));
+        }
+        let mut partial = &[0, 0, 0, 8, 1, 2][..];
+        assert!(matches!(read_with_budget(&mut partial,&budget).await,
+            Err(NetworkError::ProtocolError(err)) if err.contains("payload")));
+        assert_eq!(budget.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn reject_invalid_lengths_before_reserving_payload_bytes() {
+        let budget = Semaphore::new(1);
+        for n in [0, MAX_MESSAGE_SIZE + 1, u32::MAX] {
+            let header = n.to_be_bytes();
+            assert!(matches!(
+                read_with_budget(&mut &header[..], &budget).await,
+                Err(NetworkError::ProtocolError(_))
+            ));
+            assert_eq!(budget.available_permits(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn frame_budget_is_shared_and_released_on_drop_and_decode_error() {
+        let payload = encode_json(&NetMessage::Hello {
+            node_id: 1,
+            listen_addr: "local".into(),
+        })
+        .unwrap();
+        let size = payload.len();
+        let budget = Semaphore::new(size);
+        let mut bytes = (size as u32).to_be_bytes().to_vec();
+        bytes.extend_from_slice(&payload);
+
+        let held = read_with_budget(&mut &bytes[..], &budget)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(budget.available_permits(), 0);
+        assert!(matches!(
+            read_with_budget(&mut &bytes[..4], &budget).await,
+            Err(NetworkError::Capacity(_))
+        ));
+        drop(held);
+        assert!(read_with_budget(&mut &bytes[..], &budget)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(matches!(
+            read_with_budget(&mut &[0, 0, 0, 1, b'?'][..], &budget).await,
+            Err(NetworkError::SerializationError(_))
+        ));
+        assert_eq!(budget.available_permits(), size);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_deadline_covers_header_and_body_and_releases_bytes() {
+        let budget = Semaphore::new(8);
+        let (mut client, mut server) = tokio::io::duplex(16);
+        let start = tokio::time::Instant::now();
+        let trickle = async {
+            client.write_u8(0).await.unwrap();
+            tokio::time::sleep(IO_TIMEOUT - Duration::from_secs(1)).await;
+            client.write_all(&[0, 0, 8, 1]).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(read_with_budget(&mut server, &budget), trickle);
+        assert!(matches!(result, Err(NetworkError::Timeout("Frame read"))));
+        assert!(start.elapsed() < IO_TIMEOUT + Duration::from_millis(100));
+        assert_eq!(budget.available_permits(), 8);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_writer_times_out() {
+        let (mut writer, _reader) = tokio::io::duplex(4);
+        let msg = NetMessage::Hello {
+            node_id: 1,
+            listen_addr: "local".into(),
+        };
+        assert!(matches!(
+            write_message(&mut writer, &msg).await,
+            Err(NetworkError::Timeout("Frame write"))
+        ));
+    }
+
+    #[test]
+    fn encoding_stops_at_the_wire_limit() {
+        let mut buffer = FrameBuffer(vec![0; MAX_MESSAGE_SIZE as usize - 1]);
+        assert!(io::Write::write_all(&mut buffer, &[1, 2]).is_err());
+        assert_eq!(buffer.0.len(), MAX_MESSAGE_SIZE as usize - 1);
+    }
 
     #[tokio::test]
     async fn test_hello_roundtrip() {

@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,17 @@ class NetworkSmoke(unittest.TestCase):
         self.fail("Timed out waiting for local network")
 
     def test_pinned_join_and_operator(self):
+        self.nodes = []
+        try:
+            self.exercise_network()
+        except (AssertionError, OSError, subprocess.SubprocessError, ValueError) as err:
+            snapshots = []
+            for node in self.nodes:
+                with node.lock:
+                    snapshots.append(f"node {node.node_id}: {node.progress}")
+            self.fail(f"{err}\nLast node states\n" + "\n".join(snapshots))
+
+    def exercise_network(self):
         directory = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(directory.cleanup)
         path = Path(directory.name) / "admin.sock"
@@ -45,6 +57,7 @@ class NetworkSmoke(unittest.TestCase):
                           "--admin-socket", public_dir / "admin.sock", ok=False)
         self.assertIn("private admin socket directory", denied.stderr)
         seed = network.NodeProc(0, PORT, [], 600, admin_socket=path)
+        self.nodes.append(seed)
         self.addCleanup(seed.stop)
         self.assertTrue(seed.ready.wait(10), "No fingerprint from the seed process")
         pin = seed.pin
@@ -59,6 +72,7 @@ class NetworkSmoke(unittest.TestCase):
 
         def add_node(i):
             node = network.NodeProc(i, PORT + i, [PORT], 600, pin=pin)
+            self.nodes.append(node)
             self.addCleanup(node.stop)
             self.wait_for(lambda: network.count_nodes(PORT, pin) == i + 1)
             return node
@@ -107,6 +121,20 @@ class NetworkSmoke(unittest.TestCase):
         self.wait_for(lambda: height(2) > 0)
         before = height(2)
         self.wait_for(lambda: height(2) >= before + 4)
+
+        # Stall both transports while a separate client queries the seed.
+        with socket.create_connection(("127.0.0.1", PORT), timeout=8) as stalled, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as operator:
+            operator.settimeout(8)
+            operator.connect(str(path))
+            operator.sendall(b"\x05")  # grant opcode without a relay ID or key
+            stalled.sendall(b"\x00")  # incomplete TCP length prefix
+            self.cli("dashboard", *endpoint)
+            self.assertEqual(stalled.recv(1), b"")
+            self.assertEqual(operator.recv(1), b"")
+        self.assertGreater(height(2), before + 4)
+        policy("medium", 4)
+        self.wait_for(lambda: "policy_sequence=4" in seed.progress)
 
 
 if __name__ == "__main__":

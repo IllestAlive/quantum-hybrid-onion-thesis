@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use lru::LruCache;
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tokio::time::{interval, Duration};
 
 use super::auth::{self, Answer, PolicyUpdate, Query, SeedReply};
@@ -29,7 +29,9 @@ use crate::crypto::hybrid::NodeCryptoType;
 use crate::crypto::hybrid_sig::HybridSigningKey;
 use crate::error::{BlockchainError, BlockchainResult, NetworkError};
 use crate::network::peer::PeerManager;
-use crate::network::protocol::{read_message, write_message, NetMessage};
+#[cfg(test)]
+use crate::network::protocol::read_message;
+use crate::network::protocol::{read_frame, write_message, NetMessage, MAX_INBOUND};
 use crate::onion::message::{unwrap_layer, UnwrapResult};
 #[cfg(test)]
 use crate::onion::node::NodeCryptoTypeTag;
@@ -111,6 +113,16 @@ pub fn decode_onion_layer(data: &[u8]) -> Result<(String, Vec<u8>), NetworkError
 }
 
 impl NodeState {
+    fn log_progress(&self) {
+        // Height includes genesis, so it is also the next block number.
+        let height = self.blockchain.height();
+        log::info!(
+            "Node {}: height={height} expected_block={height} policy_sequence={}",
+            self.config.node_id,
+            self.policy_sequence()
+        );
+    }
+
     pub(super) fn policy_sequence(&self) -> u64 {
         self.policy.as_ref().map_or(0, |p| p.sequence)
     }
@@ -146,6 +158,7 @@ async fn sync_from_seed(
     chain
         .sync_chain(blocks)
         .map_err(|err| NetworkError::ProtocolError(format!("Rejected sync: {err}")))?;
+    s.log_progress();
     Ok(policy)
 }
 
@@ -306,6 +319,7 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
         seen_transactions: LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
     }));
 
+    node_state.lock().await.log_progress();
     let peer_manager = Arc::new(PeerManager::new(config.node_id, config.listen_addr()));
 
     // Start TCP listener
@@ -464,6 +478,7 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
                         // re-gossip it back to us, the dedupe cache drops
                         // it instead of treating it as a stale duplicate.
                         state.seen_blocks.put(block_hash, ());
+                        state.log_progress();
                         // Broadcast to peers
                         let msg = NetMessage::NewBlock(block);
                         drop(state); // release lock before network I/O
@@ -484,8 +499,15 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
         }
     });
 
-    // Main accept loop
+    // Wait for a slot before accepting. Pending connections stay in the OS
+    // backlog instead of spawning an unbounded queue of waiting tasks.
+    let connections = Arc::new(Semaphore::new(MAX_INBOUND));
     loop {
+        let slot = connections
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("listener pool stays open");
         let (mut stream, peer_addr) = listener.accept().await?;
         let state = node_state.clone();
         let pm = peer_manager.clone();
@@ -495,9 +517,18 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
         let gaps = block_gaps.clone();
 
         tokio::spawn(async move {
-            // Read all messages from this connection
-            while let Ok(Some(msg)) = read_message(&mut stream).await {
-                if let Err(e) = handle_message(&gaps, msg, &state, &pm, &on, &sk, &mut stream).await
+            let _slot = slot;
+            loop {
+                let frame = match read_frame(&mut stream).await {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(err) => {
+                        log::warn!("Node {node_id}: failed to read from {peer_addr}: {err}");
+                        break;
+                    }
+                };
+                if let Err(e) =
+                    handle_message(&gaps, frame.message, &state, &pm, &on, &sk, &mut stream).await
                 {
                     log::warn!(
                         "Node {}: error handling message from {}: {}",
@@ -585,6 +616,7 @@ async fn handle_message(
             // The signature isn't part of the header hash. Cache only verified blocks.
             if result.is_ok() {
                 s.seen_blocks.put(block_hash, ());
+                s.log_progress();
             }
             let height = s.blockchain.height();
             drop(s); // release lock before network I/O
@@ -645,6 +677,7 @@ async fn handle_message(
                 }
             };
 
+            drop(on_read);
             // Decoded plaintext = [2B next_hop_len][next_hop][inner]
             let (next_hop_addr, inner) = match decode_onion_layer(&peeled) {
                 Ok(x) => x,
@@ -743,6 +776,7 @@ pub(super) async fn apply_policy(
     s.policy = Some(update.clone());
     s.blockchain.state.threat_level = level;
     s.config.pqc_interval = level.pqc_interval();
+    s.log_progress();
     drop(onion);
     drop(s);
 

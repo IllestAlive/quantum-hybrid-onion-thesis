@@ -107,6 +107,12 @@ pub enum NetworkError {
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("{0} timed out")]
+    Timeout(&'static str),
+
+    #[error("Network capacity exhausted: {0}")]
+    Capacity(&'static str),
+
     #[error("Connection failed: {0}")]
     ConnectionFailed(String),
 
