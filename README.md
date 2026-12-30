@@ -125,18 +125,20 @@ The thesis considers an observer who records traffic at one point today and may 
 - **Confidentiality.** The exit sees plaintext. Protection on the final link depends on the final layer. Static relay keys provide no forward secrecy against later compromise.
 - **Independence.** The thesis's multi-layer probability bound assumes a bounded attacker and independent failures. Several layers can share the same library and algorithm. Counting post-quantum hops alone cannot establish a security level.
 - **Metadata.** The prototype uses deterministic paths and has no padding, mixing or cover traffic. It makes no general claim of resistance to traffic analysis.
-- **Trust.** The ledger runs in memory with one proposer per turn and no Byzantine quorum guarantee. The prototype assumes trusted bootstrap and administration. Threat-level announcements are unauthenticated even though the resulting registrations are signed.
+- **Trust.** The ledger runs in memory with one proposer per turn and no Byzantine quorum guarantee. The original experiments assumed trusted bootstrap and administration. The current code authenticates seed replies and policy updates as described below.
 
-**Future work** includes authenticating policy changes, introducing short-lived relay keys and measuring the network across geographically separated hosts.
+**Future work** includes introducing short-lived relay keys and measuring the network across geographically separated hosts.
 
-### Ledger checks in the current code
+### Ledger and network checks in the current code
 
-The measurements above describe the original thesis prototype. The current implementation adds two checks after the thesis evaluation.
+The measurements above describe the original thesis prototype. The checks below describe the current implementation, including changes made after the thesis evaluation.
 
 - **Block acceptance.** Local production, peer delivery and chain sync use the [same validation path](src/blockchain/chain.rs). Each block must match the scheduled validator and its previously trusted key. The ledger verifies registrations and circuit signatures in order before committing any changes. A failed sync leaves the previous chain intact.
 - **Registration order.** Every relay signs a positive `sequence` with its keys. The local counter starts at 1 and includes pending updates. Older or repeated values are rejected. An operator can still change the relay back to a previous mode with a fresh signed update.
+- **Bootstrap identity.** Obtain the genesis SHA-256 fingerprint from the local console of node 0 or another trusted channel. Joining nodes and clients verify a fresh challenge, the exact query and the signed response against that pin. This covers chain sync, relay discovery, the dashboard and Merkle proof queries. The first configured peer must be node 0.
+- **Operator authority.** Only node 0 can issue a policy change. Its optional Unix socket checks the caller's OS user ID. The other nodes verify both components of the genesis signer’s hybrid signature over a domain label, network fingerprint, sequence and requested level. A newer command supersedes earlier ones even when it repeats the current level. Joining nodes recover the latest policy from their authenticated snapshot.
 
-Start a fresh network with the same version on every node. Old registrations lack the signed sequence field. Node 0 starts the network with a signed genesis block. Joining nodes trust the first configured peer at startup and only accept extensions of that history. Use a trusted local environment. The initial TCP connection does not independently authenticate the seed, and the in-memory chain and keys do not survive a full restart.
+Start a fresh network with the same version on every node. The new protocol rejects legacy unsigned commands. The chain, keys and policy counters are in memory. Restarting the seed creates a new network and requires distributing a new pin. A pin authenticates the seed's replies. It does not encrypt the TCP connection or make the seed trustworthy. Any process running as the seed's OS user can use its enabled management socket.
 
 Run the [ledger regression tests](tests/registry_integrity.rs) with `cargo test --locked --release --test registry_integrity`.
 
@@ -158,9 +160,39 @@ cargo build --release --locked --bin quantum-hybrid-onion
 
 This 41-byte example should produce a 3,677-byte onion, with post-quantum hops at positions 3, 6 and 7. The exit should recover the original message. This demo runs in one process. To compare the profiles above, change `exit-hardened` to `standard` or `defense-grade` and keep the message fixed.
 
+### Start a local network and change the policy
+
+In a Linux or macOS terminal, start the seed with a private socket directory. Leave out `--admin-socket` to disable management. The seed prints its public fingerprint after startup.
+
+```sh
+ADMIN_DIR=$(mktemp -d /tmp/qho.XXXXXXXX)
+echo "$ADMIN_DIR/control.sock"
+./target/release/quantum-hybrid-onion node --node-id 0 --port 9000 --admin-socket "$ADMIN_DIR/control.sock"
+```
+
+In another terminal, replace the placeholder with the 64 hex digits printed by the seed. Never take a pin from the connection you are trying to authenticate.
+
+```sh
+PIN='<genesis fingerprint>'
+./target/release/quantum-hybrid-onion node --node-id 1 --port 9001 --peers 9000 --genesis-hash "$PIN"
+```
+
+Once the relays have registered, use a third terminal under the same OS account. Replace both placeholders with the values from the first terminal.
+
+```sh
+PIN='<genesis fingerprint>'
+SOCKET='<path to control.sock>'
+BIN=./target/release/quantum-hybrid-onion
+"$BIN" dashboard --connect 127.0.0.1:9000 --genesis-hash "$PIN"
+"$BIN" send --connect 127.0.0.1:9000 --genesis-hash "$PIN" --message 'Hello from the entry'
+"$BIN" set-threat-level --admin-socket "$SOCKET" --level critical
+```
+
+The acknowledgement confirms that the seed accepted the command. Allow time for the signed relay updates to enter a block. Stop each node with Ctrl+C and use a fresh socket directory for the next run.
+
 ### Run the TCP experiment
 
-With the release binary built, run the [measurement script](scripts/measure_e2e_tcp.py) using Python 3.8 or later. It starts local node processes, waits for registrations, sends tagged messages and stops the processes it started.
+With the release binary built, run the [measurement script](scripts/measure_e2e_tcp.py) using Python 3.8 or later. It reads the pin from the seed process it starts, launches the other local nodes, waits for registrations, sends tagged messages and stops the processes it started.
 
 ```sh
 python3 scripts/measure_e2e_tcp.py --nodes 3 --sends 40

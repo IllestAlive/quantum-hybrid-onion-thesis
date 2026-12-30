@@ -53,10 +53,18 @@ impl PeerManager {
         if peers.contains_key(&node_id) {
             return false;
         }
-        peers.insert(node_id, PeerInfo { node_id, listen_addr: listen_addr.clone() });
+        peers.insert(
+            node_id,
+            PeerInfo {
+                node_id,
+                listen_addr: listen_addr.clone(),
+            },
+        );
         log::info!(
             "Node {}: peer {} registered at {}",
-            self.node_id, node_id, listen_addr
+            self.node_id,
+            node_id,
+            listen_addr
         );
         true
     }
@@ -65,24 +73,18 @@ impl PeerManager {
     ///
     /// Opens a fresh TCP connection for each send (stateless approach,
     /// simpler than maintaining persistent connections for a localhost demo).
-    pub async fn send_to(
-        &self,
-        node_id: NodeId,
-        msg: &NetMessage,
-    ) -> Result<(), NetworkError> {
+    pub async fn send_to(&self, node_id: NodeId, msg: &NetMessage) -> Result<(), NetworkError> {
         let peers = self.peers.read().await;
         let peer = peers
             .get(&node_id)
             .ok_or(NetworkError::PeerNotFound(node_id))?;
 
-        let mut stream = TcpStream::connect(&peer.listen_addr)
-            .await
-            .map_err(|e| {
-                NetworkError::ConnectionFailed(format!(
-                    "Failed to connect to node {} at {}: {}",
-                    node_id, peer.listen_addr, e
-                ))
-            })?;
+        let mut stream = TcpStream::connect(&peer.listen_addr).await.map_err(|e| {
+            NetworkError::ConnectionFailed(format!(
+                "Failed to connect to node {} at {}: {}",
+                node_id, peer.listen_addr, e
+            ))
+        })?;
 
         write_message(&mut stream, msg).await?;
         Ok(())
@@ -105,14 +107,20 @@ impl PeerManager {
                     if let Err(e) = write_message(&mut stream, msg).await {
                         log::warn!(
                             "Node {}: failed to send to peer {} at {}: {}",
-                            self.node_id, peer_id, addr, e
+                            self.node_id,
+                            peer_id,
+                            addr,
+                            e
                         );
                     }
                 }
                 Err(e) => {
                     log::warn!(
                         "Node {}: failed to connect to peer {} at {}: {}",
-                        self.node_id, peer_id, addr, e
+                        self.node_id,
+                        peer_id,
+                        addr,
+                        e
                     );
                 }
             }
@@ -120,18 +128,10 @@ impl PeerManager {
     }
 
     /// Send a message to a peer by address (for initial handshake before we know their node_id).
-    pub async fn send_to_addr(
-        &self,
-        addr: &str,
-        msg: &NetMessage,
-    ) -> Result<(), NetworkError> {
-        let mut stream = TcpStream::connect(addr)
-            .await
-            .map_err(|e| {
-                NetworkError::ConnectionFailed(format!(
-                    "Failed to connect to {}: {}", addr, e
-                ))
-            })?;
+    pub async fn send_to_addr(&self, addr: &str, msg: &NetMessage) -> Result<(), NetworkError> {
+        let mut stream = TcpStream::connect(addr).await.map_err(|e| {
+            NetworkError::ConnectionFailed(format!("Failed to connect to {}: {}", addr, e))
+        })?;
         write_message(&mut stream, msg).await?;
         Ok(())
     }
@@ -143,7 +143,11 @@ impl PeerManager {
 
     /// Get the listen address for a peer by node ID.
     pub async fn peer_addr(&self, node_id: NodeId) -> Option<String> {
-        self.peers.read().await.get(&node_id).map(|p| p.listen_addr.clone())
+        self.peers
+            .read()
+            .await
+            .get(&node_id)
+            .map(|p| p.listen_addr.clone())
     }
 
     /// Get all known peer IDs.
@@ -163,10 +167,7 @@ mod tests {
         pm.add_peer(2, "127.0.0.1:8002".into()).await;
 
         assert_eq!(pm.peer_count().await, 2);
-        assert_eq!(
-            pm.peer_addr(1).await.unwrap(),
-            "127.0.0.1:8001"
-        );
+        assert_eq!(pm.peer_addr(1).await.unwrap(), "127.0.0.1:8001");
     }
 
     #[tokio::test]
@@ -179,15 +180,18 @@ mod tests {
     #[tokio::test]
     async fn test_send_to_unknown_peer() {
         let pm = PeerManager::new(0, "127.0.0.1:8000".into());
-        let msg = NetMessage::QueryNodes;
+        let msg = NetMessage::SeedQuery {
+            nonce: [0; 32],
+            query: crate::network::auth::Query::Nodes,
+        };
         let result = pm.send_to(99, &msg).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_send_to_peer() {
-        use tokio::net::TcpListener;
         use crate::network::protocol::read_message;
+        use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();

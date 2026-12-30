@@ -1,7 +1,6 @@
-use tokio::net::TcpStream;
 use crate::app::client::ClientError;
 use crate::blockchain::state::ThreatLevel;
-use crate::network::protocol::{read_message, write_message, NetMessage};
+use crate::network::auth::{request, Answer, Query};
 
 pub struct StateSnapshot {
     pub height: u64,
@@ -41,18 +40,17 @@ pub fn render(snapshot: &StateSnapshot) -> String {
         qr_percentage,
         snapshot.total_circuits,
         snapshot.total_messages,
-        format!("{} (pqc_interval={})", snapshot.threat_level.name(), snapshot.threat_level.pqc_interval())
+        format!(
+            "{} (pqc_interval={})",
+            snapshot.threat_level.name(),
+            snapshot.threat_level.pqc_interval()
+        )
     )
 }
 
 /// Queries the target node's macro state and prints an ASCII dashboard.
-pub async fn run_dashboard(connect_addr: &str) -> Result<(), ClientError> {
-    let mut stream = TcpStream::connect(connect_addr).await?;
-    write_message(&mut stream, &NetMessage::QueryState).await?;
-
-    let response = read_message(&mut stream).await?;
-
-    if let Some(NetMessage::StateResponse {
+pub async fn run_dashboard(connect_addr: &str, pin: [u8; 32]) -> Result<(), ClientError> {
+    if let Answer::State {
         height,
         threat_level,
         classical_nodes,
@@ -61,7 +59,7 @@ pub async fn run_dashboard(connect_addr: &str) -> Result<(), ClientError> {
         total_circuits,
         total_messages,
         validator_count,
-    }) = response
+    } = request(connect_addr, pin, Query::State).await?
     {
         let snapshot = StateSnapshot {
             height,
@@ -75,7 +73,7 @@ pub async fn run_dashboard(connect_addr: &str) -> Result<(), ClientError> {
         };
         println!("{}", render(&snapshot));
     } else {
-        println!("Error: Received unexpected response from node.");
+        return Err(ClientError::UnexpectedResponse);
     }
 
     Ok(())

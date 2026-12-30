@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
+use super::auth::{PolicyUpdate, Query, SeedReply};
 use crate::blockchain::block::Block;
-use crate::blockchain::state::RegisteredNodeInfo;
 use crate::blockchain::transaction::Transaction;
 use crate::error::NetworkError;
 use crate::onion::node::NodeId;
@@ -39,11 +39,11 @@ pub enum NetMessage {
     /// Broadcast a newly produced block.
     NewBlock(Block),
 
-    /// Request full chain synchronization from a peer.
-    RequestChainSync,
-
-    /// Response to a chain sync request: all blocks from genesis.
-    ChainSyncResponse { blocks: Vec<Block> },
+    SeedQuery {
+        nonce: [u8; 32],
+        query: Query,
+    },
+    SeedReply(Box<SeedReply>),
 
     /// Forward an onion-encrypted payload to the next hop.
     OnionForward {
@@ -59,55 +59,15 @@ pub enum NetMessage {
         message_hash: [u8; 32],
     },
 
-    /// Query the list of registered nodes (used by messaging clients).
-    QueryNodes,
-
-    /// Response to QueryNodes: list of all registered nodes.
-    NodesResponse {
-        nodes: Vec<RegisteredNodeInfo>,
-    },
-
-    /// Change the network threat level dynamically (Admin command).
-    SetThreatLevel(crate::blockchain::state::ThreatLevel),
-
-    /// Dashboard query to get full macro state of the node.
-    QueryState,
-
-    /// Response to QueryState.
-    StateResponse {
-        height: u64,
-        threat_level: crate::blockchain::state::ThreatLevel,
-        classical_nodes: usize,
-        pqc_nodes: usize,
-        hybrid_nodes: usize,
-        total_circuits: usize,
-        total_messages: usize,
-        validator_count: usize,
-    },
-
-    /// Request a Merkle proof for a specific transaction by its hash.
-    RequestMerkleProof {
-        tx_hash: [u8; 32],
-    },
-
-    /// Response with the Merkle proof (if found), and the block root.
-    MerkleProofResponse {
-        proof: Option<crate::blockchain::merkle::MerkleProof>,
-        root: [u8; 32],
-        block_number: u64,
-        timestamp: i64,
-    },
+    SetThreatLevel(PolicyUpdate),
 }
 
 /// Write a length-prefixed JSON message to a TCP stream.
 ///
 /// Wire format: `[4-byte big-endian length][JSON bytes]`
-pub async fn write_message(
-    stream: &mut TcpStream,
-    msg: &NetMessage,
-) -> Result<(), NetworkError> {
-    let payload = serde_json::to_vec(msg)
-        .map_err(|e| NetworkError::SerializationError(e.to_string()))?;
+pub async fn write_message(stream: &mut TcpStream, msg: &NetMessage) -> Result<(), NetworkError> {
+    let payload =
+        serde_json::to_vec(msg).map_err(|e| NetworkError::SerializationError(e.to_string()))?;
 
     let len = payload.len() as u32;
     if len > MAX_MESSAGE_SIZE {
@@ -121,10 +81,7 @@ pub async fn write_message(
         .write_all(&len.to_be_bytes())
         .await
         .map_err(NetworkError::Io)?;
-    stream
-        .write_all(&payload)
-        .await
-        .map_err(NetworkError::Io)?;
+    stream.write_all(&payload).await.map_err(NetworkError::Io)?;
     stream.flush().await.map_err(NetworkError::Io)?;
 
     Ok(())
@@ -133,9 +90,7 @@ pub async fn write_message(
 /// Read a length-prefixed JSON message from a TCP stream.
 ///
 /// Returns `None` if the connection was closed cleanly (0 bytes read).
-pub async fn read_message(
-    stream: &mut TcpStream,
-) -> Result<Option<NetMessage>, NetworkError> {
+pub async fn read_message(stream: &mut TcpStream) -> Result<Option<NetMessage>, NetworkError> {
     // Read the 4-byte length prefix
     let mut len_buf = [0u8; 4];
     match stream.read_exact(&mut len_buf).await {
@@ -190,7 +145,10 @@ mod tests {
 
         let received = server.await.unwrap();
         match received {
-            NetMessage::Hello { node_id, listen_addr } => {
+            NetMessage::Hello {
+                node_id,
+                listen_addr,
+            } => {
                 assert_eq!(node_id, 42);
                 assert_eq!(listen_addr, "127.0.0.1:8042");
             }

@@ -18,6 +18,13 @@ use quantum_hybrid_onion::onion::node::{
 };
 use quantum_hybrid_onion::DEFAULT_PQC_INTERVAL;
 
+fn parse_pin(input: &str) -> Result<[u8; 32], String> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(input, &mut bytes)
+        .map_err(|_| "Expected 64 hex digits for the genesis hash".to_string())?;
+    Ok(bytes)
+}
+
 #[derive(Parser)]
 #[command(name = "quantum-hybrid-onion")]
 #[command(about = "Quantum-resilient hybrid onion routing PoC")]
@@ -54,6 +61,12 @@ enum Commands {
 
     /// Run a blockchain node
     Node {
+        /// SHA-256 fingerprint printed locally by the seed (required for nonzero nodes)
+        #[arg(long, value_parser = parse_pin)]
+        genesis_hash: Option<[u8; 32]>,
+        /// Opt into local administration on node 0, inside a private directory
+        #[arg(long)]
+        admin_socket: Option<std::path::PathBuf>,
         /// Unique node ID
         #[arg(long)]
         node_id: u64,
@@ -77,6 +90,8 @@ enum Commands {
 
     /// Send an onion-routed message through the running network
     Send {
+        #[arg(long, value_parser = parse_pin)]
+        genesis_hash: [u8; 32],
         /// Bootstrap node address (host:port)
         #[arg(long, default_value = "127.0.0.1:9000")]
         connect: String,
@@ -107,25 +122,30 @@ enum Commands {
 
     /// Render local dashboard
     Dashboard {
+        #[arg(long, value_parser = parse_pin)]
+        genesis_hash: [u8; 32],
         #[arg(long, default_value = "127.0.0.1:8000")]
         connect: String,
     },
 
     /// Verify an anchored circuit using Merkle proofs
     VerifyCircuit {
+        #[arg(long, value_parser = parse_pin)]
+        genesis_hash: [u8; 32],
         #[arg(long, default_value = "127.0.0.1:8000")]
         connect: String,
-        
+
         /// Transaction hash to verify (hex)
         #[arg(long)]
         tx_hash: String,
     },
-    
+
     /// Set the dynamic threat level
+    #[cfg(unix)]
     SetThreatLevel {
-        #[arg(long, default_value = "127.0.0.1:8000")]
-        connect: String,
-        
+        #[arg(long)]
+        admin_socket: std::path::PathBuf,
+
         /// "low", "medium", "high", "critical"
         #[arg(long)]
         level: String,
@@ -133,10 +153,7 @@ enum Commands {
 }
 
 fn main() {
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("info"),
-    )
-    .init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     let cli = Cli::parse();
 
@@ -149,25 +166,47 @@ fn main() {
             message,
         } => cmd_demo(nodes, pqc_interval, &profile, &message),
         Commands::Node {
+            genesis_hash,
+            admin_socket,
             node_id,
             port,
             peers,
             pqc_interval,
             block_interval,
-        } => cmd_node(node_id, port, &peers, pqc_interval, block_interval),
+        } => cmd_node(
+            node_id,
+            port,
+            &peers,
+            pqc_interval,
+            block_interval,
+            genesis_hash,
+            admin_socket,
+        ),
         Commands::Send {
+            genesis_hash,
             connect,
             message,
             max_nodes,
-        } => cmd_send(&connect, &message, max_nodes),
+        } => cmd_send(&connect, &message, max_nodes, genesis_hash),
         Commands::Bench {
             iterations,
             sizes,
             intervals,
         } => cmd_bench(iterations, &sizes, &intervals),
-        Commands::Dashboard { connect } => cmd_dashboard(&connect),
-        Commands::VerifyCircuit { connect, tx_hash } => cmd_verify_circuit(&connect, &tx_hash),
-        Commands::SetThreatLevel { connect, level } => cmd_set_threat_level(&connect, &level),
+        Commands::Dashboard {
+            connect,
+            genesis_hash,
+        } => cmd_dashboard(&connect, genesis_hash),
+        Commands::VerifyCircuit {
+            connect,
+            tx_hash,
+            genesis_hash,
+        } => cmd_verify_circuit(&connect, &tx_hash, genesis_hash),
+        #[cfg(unix)]
+        Commands::SetThreatLevel {
+            admin_socket,
+            level,
+        } => cmd_set_threat_level(&admin_socket, &level),
     }
 }
 
@@ -197,7 +236,10 @@ fn cmd_demo(num_nodes: usize, pqc_interval: usize, profile: &str, message: &str)
     println!("╚══════════════════════════════════════════════════════╝\n");
 
     let p = profile.to_lowercase();
-    let defense_grade = matches!(p.as_str(), "defense-grade" | "defense_grade" | "defensegrade");
+    let defense_grade = matches!(
+        p.as_str(),
+        "defense-grade" | "defense_grade" | "defensegrade"
+    );
     let exit_hardened = matches!(
         p.as_str(),
         "selective-hardened" | "exit-hardened" | "hardened"
@@ -271,15 +313,12 @@ fn cmd_demo(num_nodes: usize, pqc_interval: usize, profile: &str, message: &str)
     // Route through circuit
     println!("▸ Routing through circuit...");
     let t2 = Instant::now();
-    let recovered = route_message_through_circuit(plaintext, &circuit, &nodes)
-        .expect("Routing failed");
+    let recovered =
+        route_message_through_circuit(plaintext, &circuit, &nodes).expect("Routing failed");
     let route_time = t2.elapsed();
 
     println!("  Route time: {:.2?}", route_time);
-    println!(
-        "  Recovered: {:?}\n",
-        String::from_utf8_lossy(&recovered)
-    );
+    println!("  Recovered: {:?}\n", String::from_utf8_lossy(&recovered));
 
     // Verify
     let success = recovered == plaintext;
@@ -291,21 +330,40 @@ fn cmd_demo(num_nodes: usize, pqc_interval: usize, profile: &str, message: &str)
 
     // Summary
     println!("─── Summary ──────────────────────────────────────────");
-    println!("  Total time:    {:.2?}", keygen_time + wrap_time + route_time);
+    println!(
+        "  Total time:    {:.2?}",
+        keygen_time + wrap_time + route_time
+    );
     println!("  Key generation: {:.2?}", keygen_time);
     println!("  Wrap:          {:.2?}", wrap_time);
     println!("  Route:         {:.2?}", route_time);
-    println!("  Overhead:      {:.1}x", onion.data.len() as f64 / plaintext.len().max(1) as f64);
-    println!("  QR ratio:      {:.0}%", circuit.quantum_resistance_ratio() * 100.0);
+    println!(
+        "  Overhead:      {:.1}x",
+        onion.data.len() as f64 / plaintext.len().max(1) as f64
+    );
+    println!(
+        "  QR ratio:      {:.0}%",
+        circuit.quantum_resistance_ratio() * 100.0
+    );
 }
 
-fn cmd_node(node_id: u64, port: u16, peers_str: &str, pqc_interval: usize, block_interval: u64) {
+fn cmd_node(
+    node_id: u64,
+    port: u16,
+    peers_str: &str,
+    pqc_interval: usize,
+    block_interval: u64,
+    genesis_hash: Option<[u8; 32]>,
+    admin_socket: Option<std::path::PathBuf>,
+) {
     let peer_ports: Vec<u16> = peers_str
         .split(',')
         .filter_map(|s| s.trim().parse().ok())
         .collect();
 
     let config = NodeConfig {
+        genesis_hash,
+        admin_socket,
         node_id,
         port,
         peer_ports,
@@ -331,7 +389,7 @@ fn cmd_node(node_id: u64, port: u16, peers_str: &str, pqc_interval: usize, block
     });
 }
 
-fn cmd_send(connect: &str, message: &str, max_nodes: usize) {
+fn cmd_send(connect: &str, message: &str, max_nodes: usize, pin: [u8; 32]) {
     use quantum_hybrid_onion::app::MessagingClient;
 
     println!("\n╔══════════════════════════════════════════════════════╗");
@@ -340,7 +398,7 @@ fn cmd_send(connect: &str, message: &str, max_nodes: usize) {
     println!("▸ Bootstrap: {}", connect);
     println!("▸ Message  : {:?}\n", message);
 
-    let client = MessagingClient::new(connect.to_string());
+    let client = MessagingClient::new(connect, pin);
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
 
     match rt.block_on(client.send_message(message, max_nodes)) {
@@ -387,8 +445,7 @@ fn cmd_bench(iterations: usize, sizes_str: &str, intervals_str: &str) {
 
     for &size in &sizes {
         for &interval in &intervals {
-            let nodes = generate_circuit_nodes(size, interval)
-                .expect("Failed to generate nodes");
+            let nodes = generate_circuit_nodes(size, interval).expect("Failed to generate nodes");
             let circuit = Circuit::build(&nodes).unwrap();
 
             let mut wrap_times = Vec::with_capacity(iterations);
@@ -429,48 +486,57 @@ fn cmd_bench(iterations: usize, sizes_str: &str, intervals_str: &str) {
         }
     }
 
-    println!("\n({} iterations per configuration, 256B payload)\n", iterations);
+    println!(
+        "\n({} iterations per configuration, 256B payload)\n",
+        iterations
+    );
 }
 
-fn cmd_dashboard(connect: &str) {
+fn cmd_dashboard(connect: &str, pin: [u8; 32]) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    if let Err(e) = rt.block_on(quantum_hybrid_onion::app::dashboard::run_dashboard(connect)) {
+    if let Err(e) = rt.block_on(quantum_hybrid_onion::app::dashboard::run_dashboard(
+        connect, pin,
+    )) {
         eprintln!("✗ Dashboard error: {}", e);
+        std::process::exit(1);
     }
 }
 
-fn cmd_verify_circuit(connect: &str, tx_hash_hex: &str) {
+fn cmd_verify_circuit(connect: &str, tx_hash_hex: &str, pin: [u8; 32]) {
     use quantum_hybrid_onion::app::MessagingClient;
-    let client = MessagingClient::new(connect.to_string());
+    let client = MessagingClient::new(connect, pin);
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     rt.block_on(async {
         if let Err(e) = client.verify_circuit(tx_hash_hex).await {
             eprintln!("✗ Verify error: {}", e);
+            std::process::exit(1);
         }
     });
 }
 
-fn cmd_set_threat_level(connect: &str, level_str: &str) {
-    use quantum_hybrid_onion::app::MessagingClient;
+#[cfg(unix)]
+fn cmd_set_threat_level(path: &std::path::Path, level_str: &str) {
     use quantum_hybrid_onion::blockchain::state::ThreatLevel;
-    
+
     let level = match level_str.to_lowercase().as_str() {
         "low" => ThreatLevel::Low,
         "medium" => ThreatLevel::Medium,
         "high" => ThreatLevel::High,
         "critical" => ThreatLevel::Critical,
         _ => {
-            eprintln!("✗ Unknown threat level: {}. Use low, medium, high, or critical.", level_str);
-            return;
+            eprintln!(
+                "✗ Unknown threat level: {}. Use low, medium, high, or critical.",
+                level_str
+            );
+            std::process::exit(2);
         }
     };
-    
-    let client = MessagingClient::new(connect.to_string());
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    rt.block_on(async {
-        match client.set_threat_level(level).await {
-            Ok(_) => println!("✓ Threat level updated to {:?}", level),
-            Err(e) => eprintln!("✗ Error setting threat level: {}", e),
+    match rt.block_on(quantum_hybrid_onion::network::admin::submit(path, level)) {
+        Ok(sequence) => println!("Seed accepted {level:?} at policy sequence {sequence}"),
+        Err(e) => {
+            eprintln!("Failed to submit policy: {e}");
+            std::process::exit(1);
         }
-    });
+    }
 }

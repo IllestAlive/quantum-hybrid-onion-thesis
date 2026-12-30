@@ -17,14 +17,10 @@ Output: evaluation_results/e2e_tcp_localhost_<N>n.csv  (+ summary on stdout)
 """
 
 import argparse
-import json
 import os
 import re
 import secrets
-import signal
-import socket
 import statistics
-import struct
 import subprocess
 import sys
 import threading
@@ -38,19 +34,35 @@ RE_DELIVER = re.compile(r"Node (\d+): .* message delivered .*hash=")
 
 
 class NodeProc:
-    def __init__(self, node_id, port, peers, block_interval):
+    def __init__(self, node_id, port, peers, block_interval, pin=None, admin_socket=None):
         args = [BIN, "node", "--node-id", str(node_id), "--port", str(port),
                 "--block-interval", str(block_interval)]
         if peers:
             args += ["--peers", ",".join(str(p) for p in peers)]
+        if pin:
+            args += ["--genesis-hash", pin]
+        if admin_socket:
+            args += ["--admin-socket", str(admin_socket)]
         env = dict(os.environ, RUST_LOG="info")
         self.node_id = node_id
         self.proc = subprocess.Popen(
-            args, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        self.pin = pin
+        self.ready = threading.Event()
+        self.stdout_thread = threading.Thread(target=self._stdout, daemon=True)
+        self.stdout_thread.start()
         self.events = []           # (t_ns, kind, line)
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self._reader, daemon=True)
         self.thread.start()
+
+    def _stdout(self):
+        # The pin comes from the process we spawned, never from a TCP reply.
+        for raw in self.proc.stdout:
+            match = re.fullmatch(rb"Genesis SHA-256: ([0-9a-f]{64})", raw.strip())
+            if match:
+                self.pin = match.group(1).decode("ascii")
+                self.ready.set()
 
     def _reader(self):
         for raw in self.proc.stderr:
@@ -72,25 +84,21 @@ class NodeProc:
 
     def stop(self):
         self.proc.terminate()
+        self.proc.wait(timeout=5)
+        self.thread.join()
+        self.stdout_thread.join()
+        self.proc.stdout.close()
+        self.proc.stderr.close()
 
 
-def query_nodes(port):
-    """Speak the length-prefixed JSON protocol: QueryNodes -> NodesResponse."""
-    with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
-        payload = json.dumps("QueryNodes").encode()
-        s.sendall(struct.pack(">I", len(payload)) + payload)
-        hdr = s.recv(4, socket.MSG_WAITALL)
-        if len(hdr) < 4:
-            return []
-        (n,) = struct.unpack(">I", hdr)
-        buf = b""
-        while len(buf) < n:
-            chunk = s.recv(n - len(buf))
-            if not chunk:
-                break
-            buf += chunk
-        msg = json.loads(buf)
-        return msg.get("NodesResponse", {}).get("nodes", [])
+def count_nodes(port, pin):
+    result = subprocess.run(
+        [BIN, "dashboard", "--connect", f"127.0.0.1:{port}", "--genesis-hash", pin],
+        capture_output=True, text=True, timeout=5, check=True)
+    match = re.search(r"(\d+) validators", result.stdout)
+    if not match:
+        raise ValueError("Missing validator count in signed dashboard response")
+    return int(match.group(1))
 
 
 def main():
@@ -106,25 +114,24 @@ def main():
     print(f"# spawning {n} nodes on ports {base}..{base + n - 1} "
           f"(block interval {args.block_interval} ms)")
     nodes = {}
-    for i in range(n):
-        peers = [base] if i > 0 else []
-        nodes[i] = NodeProc(i, base + i, peers, args.block_interval)
-        time.sleep(0.3)
-
     try:
-        # Wait until every node's RegisterNode tx is anchored in chain state.
-        deadline = time.time() + 120
-        while time.time() < deadline:
-            try:
-                regs = query_nodes(base)
-            except OSError:
-                regs = []
-            if len(regs) >= n:
+        nodes[0] = NodeProc(0, base, [], args.block_interval)
+        if not nodes[0].ready.wait(timeout=10):
+            raise RuntimeError("Seed did not publish a local genesis pin")
+        pin = nodes[0].pin
+        for i in range(1, n):
+            nodes[i] = NodeProc(i, base + i, [base], args.block_interval, pin=pin)
+            time.sleep(0.3)
+
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            if any(node.proc.poll() is not None for node in nodes.values()):
+                raise RuntimeError("A node exited before registration")
+            if count_nodes(base, pin) >= n:
                 break
             time.sleep(1.0)
         else:
-            print(f"FATAL: only {len(regs)}/{n} nodes registered", file=sys.stderr)
-            sys.exit(1)
+            raise RuntimeError("Timed out waiting for node registrations")
         print(f"# all {n} nodes registered on-chain; starting {args.sends} sends")
         time.sleep(2.0)
 
@@ -134,7 +141,7 @@ def main():
             t_launch = time.monotonic_ns()
             r = subprocess.run(
                 [BIN, "send", "--connect", f"127.0.0.1:{base}",
-                 "--message", tag, "--max-nodes", str(n)],
+                 "--genesis-hash", pin, "--message", tag, "--max-nodes", str(n)],
                 capture_output=True, text=True, timeout=30)
             client_ms = (time.monotonic_ns() - t_launch) / 1e6
             m = re.search(r"Circuit \(ids\)\s*:\s*\[(.*?)\]", r.stdout)

@@ -3,7 +3,7 @@
 //!
 //! Usage:
 //! ```text
-//! cargo run -- send --connect 127.0.0.1:9000 --message "Hello quantum world"
+//! cargo run --bin quantum-hybrid-onion -- send --connect 127.0.0.1:9000 --genesis-hash <PIN>
 //! ```
 
 use tokio::net::TcpStream;
@@ -12,8 +12,9 @@ use crate::blockchain::state::RegisteredNodeInfo;
 use crate::crypto::classical::ClassicalPublicKey;
 use crate::crypto::hybrid::{encrypt_classical, encrypt_hybrid, encrypt_pqc, EncryptedLayer};
 use crate::crypto::pqc::PqcPublicKey;
+use crate::network::auth::{request, Answer, Query};
 use crate::network::node_process::encode_onion_layer;
-use crate::network::protocol::{read_message, write_message, NetMessage};
+use crate::network::protocol::{write_message, NetMessage};
 use crate::onion::node::NodeCryptoTypeTag;
 
 /// Errors returned by the messaging client.
@@ -36,22 +37,21 @@ pub enum ClientError {
 /// A client that can query the blockchain and route onion messages.
 pub struct MessagingClient {
     bootstrap_addr: String,
+    pin: [u8; 32],
 }
 
 impl MessagingClient {
-    pub fn new(bootstrap_addr: impl Into<String>) -> Self {
+    pub fn new(bootstrap_addr: impl Into<String>, pin: [u8; 32]) -> Self {
         Self {
             bootstrap_addr: bootstrap_addr.into(),
+            pin,
         }
     }
 
     /// Fetch the list of registered nodes from the bootstrap node.
     pub async fn fetch_registered_nodes(&self) -> Result<Vec<RegisteredNodeInfo>, ClientError> {
-        let mut stream = TcpStream::connect(&self.bootstrap_addr).await?;
-        write_message(&mut stream, &NetMessage::QueryNodes).await?;
-
-        match read_message(&mut stream).await? {
-            Some(NetMessage::NodesResponse { nodes }) => Ok(nodes),
+        match request(&self.bootstrap_addr, self.pin, Query::Nodes).await? {
+            Answer::Nodes(nodes) => Ok(nodes),
             _ => Err(ClientError::UnexpectedResponse),
         }
     }
@@ -146,39 +146,32 @@ impl MessagingClient {
         })
     }
 
-    /// Admin command: Change the global threat level to dynamically alter PQC density
-    pub async fn set_threat_level(
-        &self,
-        level: crate::blockchain::state::ThreatLevel,
-    ) -> Result<(), ClientError> {
-        let mut stream = TcpStream::connect(&self.bootstrap_addr).await?;
-        let msg = NetMessage::SetThreatLevel(level);
-        write_message(&mut stream, &msg).await?;
-        Ok(())
-    }
-
     /// Fetch a Merkle proof for a transaction and verify it against the block root
-    pub async fn verify_circuit(
-        &self,
-        tx_hash_hex: &str,
-    ) -> Result<bool, ClientError> {
+    pub async fn verify_circuit(&self, tx_hash_hex: &str) -> Result<bool, ClientError> {
         let mut tx_hash = [0u8; 32];
-        let bytes = hex::decode(tx_hash_hex).map_err(|_| ClientError::InvalidKey("Invalid hex string".into()))?;
+        let bytes = hex::decode(tx_hash_hex)
+            .map_err(|_| ClientError::InvalidKey("Invalid hex string".into()))?;
         if bytes.len() != 32 {
-            return Err(ClientError::InvalidKey("Hex string must be 32 bytes".into()));
+            return Err(ClientError::InvalidKey(
+                "Hex string must be 32 bytes".into(),
+            ));
         }
         tx_hash.copy_from_slice(&bytes);
 
-        let mut stream = TcpStream::connect(&self.bootstrap_addr).await?;
-        write_message(&mut stream, &NetMessage::RequestMerkleProof { tx_hash }).await?;
-
-        match read_message(&mut stream).await? {
-            Some(NetMessage::MerkleProofResponse { proof, root, block_number, timestamp: _ }) => {
+        match request(&self.bootstrap_addr, self.pin, Query::Proof(tx_hash)).await? {
+            Answer::Proof {
+                proof,
+                root,
+                block_number,
+            } => {
                 if let Some(p) = proof {
                     let valid = p.verify(tx_hash, root);
                     if valid {
-                        println!("✓ Verified! Tx included in Block #{} (Root: {})",
-                                 block_number, hex::encode(root));
+                        println!(
+                            "✓ Verified! Tx included in Block #{} (Root: {})",
+                            block_number,
+                            hex::encode(root)
+                        );
                         Ok(true)
                     } else {
                         println!("✗ Invalid Proof received for Block #{}", block_number);
@@ -250,8 +243,8 @@ mod tests {
 
     #[test]
     fn test_build_circuit_empty_nodes() {
-        let client = MessagingClient::new("127.0.0.1:0");
-        
+        let client = MessagingClient::new("127.0.0.1:0", [1; 32]);
+
         let result = client.build_circuit(vec![], 3);
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), ClientError::NoNodes));
@@ -259,8 +252,8 @@ mod tests {
 
     #[test]
     fn test_build_circuit_truncates_nodes() {
-        let client = MessagingClient::new("127.0.0.1:0");
-        
+        let client = MessagingClient::new("127.0.0.1:0", [1; 32]);
+
         let nodes = vec![
             RegisteredNodeInfo {
                 node_id: 0,
@@ -284,7 +277,7 @@ mod tests {
                 listen_addr: "127.0.0.1:9002".into(),
             },
         ];
-        
+
         let circuit = client.build_circuit(nodes.clone(), 2).unwrap();
         assert_eq!(circuit.len(), 2);
         assert_eq!(circuit[0].node_id, 0);
@@ -293,8 +286,8 @@ mod tests {
 
     #[test]
     fn test_wrap_onion_empty_circuit() {
-        let client = MessagingClient::new("127.0.0.1:0");
-        
+        let client = MessagingClient::new("127.0.0.1:0", [1; 32]);
+
         let result = client.wrap_onion(b"hello", &[]);
         assert!(result.is_err());
         assert!(matches!(result.unwrap_err(), ClientError::NoNodes));
@@ -302,7 +295,7 @@ mod tests {
 
     #[test]
     fn test_messaging_client_new() {
-        let client = MessagingClient::new("127.0.0.1:9000");
+        let client = MessagingClient::new("127.0.0.1:9000", [1; 32]);
         assert_eq!(client.bootstrap_addr, "127.0.0.1:9000");
     }
 }

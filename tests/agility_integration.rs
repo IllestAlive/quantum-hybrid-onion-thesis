@@ -13,8 +13,8 @@
 //!    (c) Old-key decryption fails (role mismatch)
 //!    (d) New circuit succeeds with Critical threat
 
-use std::sync::Arc;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
@@ -24,8 +24,12 @@ use quantum_hybrid_onion::crypto::hybrid::NodeCryptoType;
 use quantum_hybrid_onion::crypto::hybrid_sig::HybridSigningKey;
 use quantum_hybrid_onion::network::node_process::{NodeConfig, NodeState, SEEN_CACHE_CAP};
 use quantum_hybrid_onion::onion::circuit::Circuit;
-use quantum_hybrid_onion::onion::message::{route_message_through_circuit, wrap_message, unwrap_layer};
-use quantum_hybrid_onion::onion::node::{generate_circuit_nodes, OnionNode, NodeCryptoTypeTag, assign_node_role};
+use quantum_hybrid_onion::onion::message::{
+    route_message_through_circuit, unwrap_layer, wrap_message,
+};
+use quantum_hybrid_onion::onion::node::{
+    assign_node_role, generate_circuit_nodes, NodeCryptoTypeTag, OnionNode,
+};
 
 /// Test that cryptographic agility triggers key rotation when threat level changes.
 #[tokio::test]
@@ -70,6 +74,8 @@ async fn test_cryptographic_agility_integration() {
         bc.produce_block(&signing_key, i as u64).unwrap();
 
         let config = NodeConfig {
+            genesis_hash: None,
+            admin_socket: None,
             node_id: i as u64,
             port: 0,
             peer_ports: vec![],
@@ -78,6 +84,7 @@ async fn test_cryptographic_agility_integration() {
         };
 
         let state = Arc::new(Mutex::new(NodeState {
+            policy: None,
             blockchain: bc,
             config,
             seen_blocks: lru::LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
@@ -98,7 +105,8 @@ async fn test_cryptographic_agility_integration() {
             role,
             onion.read().await.crypto_type,
             "Node {} should start with role {:?}",
-            i, role
+            i,
+            role
         );
     }
 
@@ -126,7 +134,10 @@ async fn test_cryptographic_agility_integration() {
         let mut on_write = onion.write().await;
 
         if on_write.crypto_type != required_role {
-            println!("Node {}: rotating from {:?} back to {:?}", i, on_write.crypto_type, required_role);
+            println!(
+                "Node {}: rotating from {:?} back to {:?}",
+                i, on_write.crypto_type, required_role
+            );
 
             let new_node: OnionNode = match required_role {
                 NodeCryptoType::Classical => OnionNode::new_classical(i as u64),
@@ -156,7 +167,10 @@ async fn test_cryptographic_agility_integration() {
             let sig = sk.sign(&body).unwrap();
             reg.signature = sig.to_bytes();
 
-            state.blockchain.add_transaction(Transaction::RegisterNode(reg)).unwrap();
+            state
+                .blockchain
+                .add_transaction(Transaction::RegisterNode(reg))
+                .unwrap();
         }
     }
 
@@ -164,9 +178,11 @@ async fn test_cryptographic_agility_integration() {
     for (i, onion) in onion_nodes.iter().enumerate() {
         let role = assign_node_role(i, pqc_interval_return_low);
         assert_eq!(
-            onion.read().await.crypto_type, role,
+            onion.read().await.crypto_type,
+            role,
             "Round-trip: Node {} should return to {:?}",
-            i, role
+            i,
+            role
         );
     }
     println!("Phase 3a: Round-trip to Low threat successful");
@@ -181,7 +197,10 @@ async fn test_cryptographic_agility_integration() {
         let mut on_write = onion.write().await;
 
         if on_write.crypto_type != required_role {
-            println!("Node {}: rotating from {:?} to {:?}", i, on_write.crypto_type, required_role);
+            println!(
+                "Node {}: rotating from {:?} to {:?}",
+                i, on_write.crypto_type, required_role
+            );
 
             let new_node: OnionNode = match required_role {
                 NodeCryptoType::Classical => OnionNode::new_classical(i as u64),
@@ -212,7 +231,10 @@ async fn test_cryptographic_agility_integration() {
             let sig = sk.sign(&body).unwrap();
             reg.signature = sig.to_bytes();
 
-            state.blockchain.add_transaction(Transaction::RegisterNode(reg)).unwrap();
+            state
+                .blockchain
+                .add_transaction(Transaction::RegisterNode(reg))
+                .unwrap();
         }
     }
 
@@ -224,9 +246,11 @@ async fn test_cryptographic_agility_integration() {
     for (i, onion) in onion_nodes.iter().enumerate() {
         let role = assign_node_role(i, pqc_interval_critical);
         assert_eq!(
-            onion.read().await.crypto_type, role,
+            onion.read().await.crypto_type,
+            role,
             "Assertion (a): Node {} identity should be {:?} after escalation",
-            i, role
+            i,
+            role
         );
     }
     println!("Assertion (a) PASSED: OnionNode identities changed");
@@ -239,7 +263,11 @@ async fn test_cryptographic_agility_integration() {
                 if r.crypto_type == NodeCryptoTypeTag::Pqc
                     || r.crypto_type == NodeCryptoTypeTag::Hybrid)
         });
-        assert!(has_pqc_reg, "Assertion (b): Node {} should have new PQC RegisterNodeTx queued", i);
+        assert!(
+            has_pqc_reg,
+            "Assertion (b): Node {} should have new PQC RegisterNodeTx queued",
+            i
+        );
     }
     println!("Assertion (b) PASSED: New RegisterNodeTx queued for each rotated node");
 
@@ -259,8 +287,13 @@ async fn test_cryptographic_agility_integration() {
     let nodes_critical = generate_circuit_nodes(3, pqc_interval_critical).unwrap();
     let circuit_critical = Circuit::build(&nodes_critical).unwrap();
     let payload_critical = b"Message after threat escalation";
-    let recovered_critical = route_message_through_circuit(payload_critical, &circuit_critical, &nodes_critical).unwrap();
-    assert_eq!(&recovered_critical, payload_critical, "Assertion (d): New circuit should succeed");
+    let recovered_critical =
+        route_message_through_circuit(payload_critical, &circuit_critical, &nodes_critical)
+            .unwrap();
+    assert_eq!(
+        &recovered_critical, payload_critical,
+        "Assertion (d): New circuit should succeed"
+    );
     println!(
         "Assertion (d) PASSED: New circuit succeeds (PQC ratio: {:.1}%)",
         circuit_critical.quantum_resistance_ratio() * 100.0
@@ -280,7 +313,10 @@ async fn test_cryptographic_agility_integration() {
         "Assertion (e): stale classical node must not decrypt PQC-wrapped layer, got {:?}",
         stale_result
     );
-    println!("Assertion (e) PASSED: stale-key decryption rejected ({:?})", stale_result.err());
+    println!(
+        "Assertion (e) PASSED: stale-key decryption rejected ({:?})",
+        stale_result.err()
+    );
 
     println!("\n=== Cryptographic Agility Integration Test: ALL PASSED ===");
 }
