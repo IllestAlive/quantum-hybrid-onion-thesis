@@ -13,11 +13,12 @@
 //! ```
 
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lru::LruCache;
 use tokio::net::TcpListener;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::time::{interval, Duration};
 
 use super::auth::{self, Answer, PolicyUpdate, Query, SeedReply};
@@ -124,6 +125,84 @@ async fn request_chain(
         _ => Err(NetworkError::ProtocolError(
             "Expected chain sync response".into(),
         )),
+    }
+}
+
+/// Both startup and gap recovery use the pinned seed. Gossip may advance
+/// the tip while we wait, so compare against the live chain after the read.
+async fn sync_from_seed(
+    seed: &str,
+    pin: BlockHash,
+    state: &Mutex<NodeState>,
+) -> Result<Option<PolicyUpdate>, NetworkError> {
+    let (blocks, policy) = tokio::time::timeout(Duration::from_secs(2), request_chain(seed, pin))
+        .await
+        .map_err(|_| NetworkError::ProtocolError("Chain sync timed out".into()))??;
+    let mut s = state.lock().await;
+    let chain = &mut s.blockchain;
+    if blocks.len() < chain.blocks.len() && chain.blocks.starts_with(&blocks) {
+        return Ok(None);
+    }
+    chain
+        .sync_chain(blocks)
+        .map_err(|err| NetworkError::ProtocolError(format!("Rejected sync: {err}")))?;
+    Ok(policy)
+}
+
+/// A late, lower-numbered block must not hide a higher one seen earlier.
+/// Keep just the highest hint per batch, never the unverified payloads.
+#[derive(Default)]
+struct BlockGaps {
+    highest: AtomicU64,
+    ready: Notify,
+}
+
+impl BlockGaps {
+    fn report(&self, number: u64) {
+        self.highest.fetch_max(number, Ordering::Relaxed);
+        self.ready.notify_one();
+    }
+
+    async fn next(&self) -> u64 {
+        loop {
+            self.ready.notified().await;
+            let target = self.highest.swap(0, Ordering::Relaxed);
+            if target != 0 {
+                return target;
+            }
+        }
+    }
+}
+
+async fn recover_gaps(gaps: &BlockGaps, seed: &str, pin: BlockHash, state: &Mutex<NodeState>) {
+    const ATTEMPTS: u32 = 3;
+    let mut next_request = tokio::time::Instant::now();
+    loop {
+        let target = gaps.next().await;
+        for attempt in 1..=ATTEMPTS {
+            tokio::time::sleep_until(next_request).await;
+            let expected = state.lock().await.blockchain.height();
+            if expected > target {
+                break;
+            }
+            // A future block number is only a hint. Never allocate a range
+            // from it or use the sender's address as the source of history.
+            if let Err(err) = sync_from_seed(seed, pin, state).await {
+                log::warn!("Sync attempt {attempt}/{ATTEMPTS} for #{expected} failed: {err}");
+            }
+            next_request =
+                tokio::time::Instant::now() + Duration::from_millis(250 * u64::from(attempt));
+            let height = state.lock().await.blockchain.height();
+            if height > target {
+                log::info!("Recovered blocks from #{expected} through #{}", height - 1);
+                break;
+            }
+            if attempt == ATTEMPTS {
+                log::warn!(
+                    "Still missing block #{height} after {attempt} attempts (observed #{target})"
+                );
+            }
+        }
     }
 }
 
@@ -260,6 +339,10 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
         config.listen_addr()
     );
 
+    // One receiver owns all catch-up requests. A gap noticed during the
+    // startup snapshot stays pending even if no further block arrives.
+    let block_gaps = Arc::new(BlockGaps::default());
+    let gaps_for_sync = block_gaps.clone();
     // Connect to peers after a short delay (let them start up)
     let pm_clone = peer_manager.clone();
     let state_clone = node_state.clone();
@@ -301,21 +384,13 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
         // A policy can change between the initial snapshot and joining gossip.
         if config_clone.node_id != 0 {
             let seed = &config_clone.peer_addrs()[0];
-            let snapshot =
-                tokio::time::timeout(Duration::from_secs(2), request_chain(seed, pin)).await;
-            let Ok(Ok((blocks, policy))) = snapshot else {
-                log::error!("Failed to authenticate catch-up snapshot");
-                return;
-            };
-            {
-                let mut s = state_clone.lock().await;
-                if blocks.len() > s.blockchain.blocks.len() {
-                    if let Err(e) = s.blockchain.sync_chain(blocks) {
-                        log::error!("Rejected startup sync: {e}");
-                        return;
-                    }
+            let policy = match sync_from_seed(seed, pin, &state_clone).await {
+                Ok(policy) => policy,
+                Err(err) => {
+                    log::error!("Startup sync failed: {err}");
+                    return;
                 }
-            }
+            };
             if let Some(update) = policy {
                 if let Err(e) =
                     apply_policy(update, &state_clone, &pm_clone, &on_clone, &sk_clone).await
@@ -349,6 +424,10 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
                     e
                 );
             }
+        }
+        if config_clone.node_id != 0 {
+            let seed = &config_clone.peer_addrs()[0];
+            recover_gaps(&gaps_for_sync, seed, pin, &state_clone).await;
         }
     });
 
@@ -413,12 +492,12 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
         let on = onion_node.clone();
         let sk = signing_key.clone();
         let node_id = config.node_id;
+        let gaps = block_gaps.clone();
 
         tokio::spawn(async move {
             // Read all messages from this connection
             while let Ok(Some(msg)) = read_message(&mut stream).await {
-                if let Err(e) =
-                    handle_message(node_id, msg, &state, &pm, &on, &sk, &mut stream).await
+                if let Err(e) = handle_message(&gaps, msg, &state, &pm, &on, &sk, &mut stream).await
                 {
                     log::warn!(
                         "Node {}: error handling message from {}: {}",
@@ -435,7 +514,7 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
 
 /// Handle a single incoming network message.
 async fn handle_message(
-    node_id: NodeId,
+    gaps: &BlockGaps,
     msg: NetMessage,
     state: &Arc<Mutex<NodeState>>,
     peer_manager: &Arc<PeerManager>,
@@ -443,6 +522,7 @@ async fn handle_message(
     signing_key: &Arc<HybridSigningKey>,
     stream: &mut tokio::net::TcpStream,
 ) -> Result<(), NetworkError> {
+    let node_id = peer_manager.node_id;
     match msg {
         NetMessage::Hello {
             node_id: peer_id,
@@ -491,6 +571,14 @@ async fn handle_message(
                     block_num,
                     hex::encode(&block_hash[..8])
                 );
+                return Ok(());
+            }
+            if node_id != 0 && block_num > s.blockchain.height() {
+                log::debug!(
+                    "Node {node_id}: expected #{}, observed #{block_num}",
+                    s.blockchain.height()
+                );
+                gaps.report(block_num);
                 return Ok(());
             }
             let result = s.blockchain.receive_block(block.clone());
@@ -803,7 +891,7 @@ mod tests {
             let (mut stream, _) = listener0.accept().await.unwrap();
             if let Ok(Some(msg)) = read_message(&mut stream).await {
                 handle_message(
-                    0,
+                    &BlockGaps::default(),
                     msg,
                     &state0_clone,
                     &pm0_clone,
@@ -972,7 +1060,7 @@ mod tests {
         )
         .unwrap();
         handle_message(
-            0,
+            &BlockGaps::default(),
             NetMessage::SetThreatLevel(update),
             &state,
             &pm,
@@ -1041,7 +1129,7 @@ mod tests {
         invalid.header.signature.clear();
         for candidate in [invalid, block.clone(), block] {
             handle_message(
-                1,
+                &BlockGaps::default(),
                 NetMessage::NewBlock(candidate),
                 &state,
                 &pm,
@@ -1111,7 +1199,7 @@ mod tests {
         let current = PolicyUpdate::issue(&genesis, 1, ThreatLevel::Medium, &signing_key).unwrap();
         for update in [current.clone(), older, current] {
             handle_message(
-                0,
+                &BlockGaps::default(),
                 NetMessage::SetThreatLevel(update),
                 &state,
                 &pm,
@@ -1225,3 +1313,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod sync_tests;
