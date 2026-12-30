@@ -22,7 +22,7 @@ In the [seven-hop comparison](#exit-placement), changing just the exit brought p
 
 ### From a signed registration to a delivered message
 
-1. **Register.** Each relay publishes its address, encryption keys, cryptographic role and long-term verification key. A signed registration binds these fields together. The ledger checks that later updates preserve the original signing identity.
+1. **Register.** Each relay publishes its address, encryption keys, cryptographic role and long-term verification key. A signed registration binds these fields together. The ledger checks the original signing identity and requires a higher signed sequence number on each update.
 2. **Commit.** Validators take turns proposing blocks under round-robin Proof of Authority. Each block header commits to the previous block and a SHA-256 Merkle root over its transactions.
 3. **Build.** The sender queries a bootstrap node for the ledger's relay directory, orders relays by ID and wraps the message from exit to entry. Every intermediate layer contains the next address and the remaining encrypted packet.
 4. **Forward.** Independent Rust processes communicate over TCP. Each relay authenticates and removes its layer, reads the next address and forwards the rest. The exit recovers the plaintext and broadcasts a hash of the message.
@@ -127,7 +127,18 @@ The thesis considers an observer who records traffic at one point today and may 
 - **Metadata.** The prototype uses deterministic paths and has no padding, mixing or cover traffic. It makes no general claim of resistance to traffic analysis.
 - **Trust.** The ledger runs in memory with one proposer per turn and no Byzantine quorum guarantee. The prototype assumes trusted bootstrap and administration. Threat-level announcements are unauthenticated even though the resulting registrations are signed.
 
-**Future work** includes authenticating policy changes, strengthening validator identity checks, introducing short-lived relay keys and measuring the network across geographically separated hosts.
+**Future work** includes authenticating policy changes, introducing short-lived relay keys and measuring the network across geographically separated hosts.
+
+### Ledger checks in the current code
+
+The measurements above describe the original thesis prototype. The current implementation adds two checks after the thesis evaluation.
+
+- **Block acceptance.** Local production, peer delivery and chain sync use the [same validation path](src/blockchain/chain.rs). Each block must match the scheduled validator and its previously trusted key. The ledger verifies registrations and circuit signatures in order before committing any changes. A failed sync leaves the previous chain intact.
+- **Registration order.** Every relay signs a positive `sequence` with its keys. The local counter starts at 1 and includes pending updates. Older or repeated values are rejected. An operator can still change the relay back to a previous mode with a fresh signed update.
+
+Start a fresh network with the same version on every node. Old registrations lack the signed sequence field. Node 0 starts the network with a signed genesis block. Joining nodes trust the first configured peer at startup and only accept extensions of that history. Use a trusted local environment. The initial TCP connection does not independently authenticate the seed, and the in-memory chain and keys do not survive a full restart.
+
+Run the [ledger regression tests](tests/registry_integrity.rs) with `cargo test --locked --release --test registry_integrity`.
 
 ## Run the prototype
 

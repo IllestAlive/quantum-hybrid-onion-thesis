@@ -1,0 +1,254 @@
+//! End-to-end ledger checks with independent relay and validator identities.
+use quantum_hybrid_onion::blockchain::{
+    AnchorCircuitTx, Block, Blockchain, RegisterNodeTx, Transaction,
+};
+use quantum_hybrid_onion::crypto::hybrid_sig::HybridSigningKey;
+use quantum_hybrid_onion::error::BlockchainError;
+use quantum_hybrid_onion::onion::node::{NodeCryptoTypeTag, OnionNode};
+
+fn key() -> HybridSigningKey {
+    HybridSigningKey::generate().unwrap()
+}
+
+fn registration(signer: &HybridSigningKey, node: OnionNode, sequence: u64) -> Transaction {
+    let info = node.public_info();
+    let mut reg = RegisterNodeTx {
+        node_id: info.id,
+        sequence,
+        crypto_type: info.crypto_type,
+        classical_pk: info.classical_pk_bytes,
+        pqc_pk: info.pqc_pk_bytes,
+        verifying_key: signer.verifying_key().to_bytes(),
+        listen_addr: "127.0.0.1:8000".into(),
+        timestamp: 1000, // Keep time fixed so only the signed sequence can order updates.
+        signature: vec![],
+    };
+    reg.signature = signer.sign(&reg.signable_bytes()).unwrap().to_bytes();
+    Transaction::RegisterNode(reg)
+}
+
+fn next_block(chain: &Blockchain, signer: &HybridSigningKey, txs: Vec<Transaction>) -> Block {
+    let mut block = Block::new(
+        chain.height(),
+        chain.tip_hash(),
+        txs,
+        1001,
+        0,
+        &signer.verifying_key(),
+    );
+    block.sign(signer).unwrap();
+    block
+}
+
+fn registered(signer: &HybridSigningKey) -> Blockchain {
+    let mut chain = Blockchain::new(signer, 0).unwrap();
+    chain
+        .add_transaction(registration(signer, OnionNode::new_classical(0), 1))
+        .unwrap();
+    chain.produce_block(signer, 0).unwrap();
+    chain
+}
+
+fn follower(chain: &Blockchain) -> Blockchain {
+    Blockchain::from_trusted_genesis(chain.blocks[0].clone()).unwrap()
+}
+
+#[test]
+fn signer_must_match_the_pinned_or_registered_key() {
+    let owner = key();
+    let other = key();
+    let mut chain = Blockchain::new(&owner, 0).unwrap();
+    let mut replica = follower(&chain);
+    chain
+        .add_transaction(registration(&owner, OnionNode::new_classical(0), 1))
+        .unwrap();
+    for _ in 0..2 {
+        let wrong = next_block(&chain, &other, vec![]);
+        let mut history = chain.blocks.clone();
+        history.push(wrong.clone());
+        assert!(replica.sync_chain(history).is_err());
+        assert_eq!(replica.height(), 1);
+        let pending = chain.pending_txs.clone();
+        assert!(chain.receive_block(wrong).is_err());
+        assert!(chain.produce_block(&other, 0).is_err());
+        assert_eq!(chain.pending_txs, pending);
+        chain.produce_block(&owner, 0).unwrap();
+    }
+    replica.sync_chain(chain.blocks.clone()).unwrap();
+    assert_eq!(replica.tip_hash(), chain.tip_hash());
+}
+
+#[test]
+fn invalid_registration_rolls_back_the_whole_block_and_sync_batch() {
+    let owner = key();
+    let mut chain = registered(&owner);
+    let mut replica = follower(&chain);
+    let pending = registration(&key(), OnionNode::new_classical(2), 1);
+    chain.add_transaction(pending.clone()).unwrap();
+    let mut invalid = registration(&owner, OnionNode::new_classical(0), 2);
+    if let Transaction::RegisterNode(reg) = &mut invalid {
+        reg.classical_pk[0] ^= 1;
+    }
+    let block = next_block(&chain, &owner, vec![pending.clone(), invalid]);
+    let tip = chain.tip_hash();
+    assert!(matches!(
+        chain.receive_block(block.clone()),
+        Err(BlockchainError::InvalidTransaction(_))
+    ));
+    assert_eq!(chain.tip_hash(), tip);
+    assert_eq!(chain.state.height, 2);
+    assert_eq!(chain.consensus.validators(), &[0]);
+    assert_eq!(chain.state.node_registry.len(), 1);
+    assert_eq!(chain.pending_txs, vec![pending]);
+
+    let mut history = chain.blocks.clone();
+    history.push(block);
+    assert!(replica.sync_chain(history).is_err());
+    assert_eq!(replica.height(), 1);
+    assert!(replica.state.node_registry.is_empty());
+    assert!(replica.consensus.validators().is_empty());
+}
+
+#[test]
+fn stale_classical_record_cannot_undo_a_hybrid_rotation() {
+    let owner = key();
+    let mut chain = Blockchain::new(&owner, 0).unwrap();
+    let old = registration(&owner, OnionNode::new_classical(0), 1);
+    chain.add_transaction(old.clone()).unwrap();
+    assert!(chain.add_transaction(old.clone()).is_err());
+    assert_eq!(chain.next_registration_sequence(0).unwrap(), 2);
+    let hybrid = registration(&owner, OnionNode::new_hybrid(0).unwrap(), 2);
+    chain.add_transaction(hybrid.clone()).unwrap();
+    chain.produce_block(&owner, 0).unwrap();
+    assert_eq!(chain.next_registration_sequence(0).unwrap(), 3);
+    for stale in [old.clone(), hybrid] {
+        assert!(matches!(
+            chain.add_transaction(stale.clone()),
+            Err(BlockchainError::StaleRegistration { .. })
+        ));
+        let block = next_block(&chain, &owner, vec![stale]);
+        assert!(chain.receive_block(block.clone()).is_err());
+        let mut history = chain.blocks.clone();
+        history.push(block);
+        assert!(follower(&chain).sync_chain(history).is_err());
+    }
+    let current = &chain.state.node_registry[&0];
+    assert_eq!(current.sequence, 2);
+    assert_eq!(current.info.crypto_type, NodeCryptoTypeTag::Hybrid);
+    let mut modified = old;
+    if let Transaction::RegisterNode(reg) = &mut modified {
+        reg.sequence = 3;
+    }
+    assert!(chain.state.apply_tx(&modified, 2).is_err());
+    let authorized = registration(&owner, OnionNode::new_classical(0), 3);
+    chain.add_transaction(authorized).unwrap();
+    chain.produce_block(&owner, 0).unwrap();
+    assert_eq!(chain.state.node_registry[&0].sequence, 3);
+}
+
+#[test]
+fn pending_updates_survive_sync_only_while_current() {
+    let owner = key();
+    let mut chain = registered(&owner);
+    let mut replica = follower(&chain);
+    replica.sync_chain(chain.blocks.clone()).unwrap();
+    let second = registration(&owner, OnionNode::new_classical(0), 2);
+    let third = registration(&owner, OnionNode::new_classical(0), 3);
+    replica.add_transaction(second.clone()).unwrap();
+    replica.add_transaction(third.clone()).unwrap();
+    chain.add_transaction(second).unwrap();
+    chain.produce_block(&owner, 0).unwrap();
+    replica.sync_chain(chain.blocks.clone()).unwrap();
+    assert_eq!(replica.pending_txs, vec![third]);
+    let fourth = registration(&owner, OnionNode::new_classical(0), 4);
+    chain.add_transaction(fourth).unwrap();
+    replica
+        .receive_block(chain.produce_block(&owner, 0).unwrap())
+        .unwrap();
+    assert!(replica.pending_txs.is_empty());
+    assert_eq!(replica.next_registration_sequence(0).unwrap(), 5);
+}
+
+#[test]
+fn sequence_is_required_and_never_wraps() {
+    let owner = key();
+    let mut chain = registered(&owner);
+    let tx = registration(&owner, OnionNode::new_classical(0), u64::MAX);
+    let mut wire = serde_json::to_value(&tx).unwrap();
+    wire["RegisterNode"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sequence");
+    assert!(serde_json::from_value::<Transaction>(wire).is_err());
+    chain.add_transaction(tx).unwrap();
+    assert!(chain.next_registration_sequence(0).is_err());
+    chain.produce_block(&owner, 0).unwrap();
+    assert!(chain.next_registration_sequence(0).is_err());
+}
+
+#[test]
+fn sync_rejects_forks_and_wrong_proposers() {
+    let owner = key();
+    let mut chain = registered(&owner);
+    let other = key();
+    let mut replica = follower(&chain);
+    assert!(replica.sync_chain(registered(&other).blocks).is_err());
+    chain
+        .add_transaction(registration(&other, OnionNode::new_classical(1), 1))
+        .unwrap();
+    chain.produce_block(&owner, 0).unwrap();
+    assert!(chain.produce_block(&owner, 0).is_err());
+    let mut history = chain.blocks.clone();
+    history.push(next_block(&chain, &owner, vec![]));
+    assert!(matches!(
+        replica.sync_chain(history),
+        Err(BlockchainError::WrongValidator { .. })
+    ));
+    chain.produce_block(&other, 1).unwrap();
+    replica.sync_chain(chain.blocks.clone()).unwrap();
+    assert_eq!(replica.tip_hash(), chain.tip_hash());
+}
+
+#[test]
+fn block_signature_does_not_replace_circuit_creator_signature() {
+    let owner = key();
+    let mut chain = registered(&owner);
+    let anchor = AnchorCircuitTx {
+        circuit_id: [9; 32],
+        node_ids: vec![0],
+        pqc_node_count: 0,
+        pqc_ratio: 0.0,
+        creator_node_id: 0,
+        timestamp: 12,
+        signature: vec![],
+    };
+    let block = next_block(&chain, &owner, vec![Transaction::AnchorCircuit(anchor)]);
+    assert!(chain.receive_block(block).is_err());
+    assert!(chain.state.circuit_registry.is_empty());
+}
+
+#[test]
+fn genesis_must_be_signed_and_its_identity_is_reserved() {
+    assert!(Blockchain::from_trusted_genesis(Block::deterministic_genesis()).is_err());
+    let owner = key();
+    let mut chain = Blockchain::new(&owner, 0).unwrap();
+    let wrong = registration(&key(), OnionNode::new_classical(0), 1);
+    assert!(chain.add_transaction(wrong.clone()).is_err());
+    assert!(chain
+        .receive_block(next_block(&chain, &owner, vec![wrong]))
+        .is_err());
+}
+
+#[test]
+fn a_second_copy_in_the_same_block_leaves_no_registration() {
+    let owner = key();
+    let mut chain = Blockchain::new(&owner, 0).unwrap();
+    let tx = registration(&owner, OnionNode::new_classical(0), 1);
+    let duplicate = next_block(&chain, &owner, vec![tx.clone(), tx]);
+    assert!(matches!(
+        chain.receive_block(duplicate),
+        Err(BlockchainError::StaleRegistration { .. })
+    ));
+    assert!(chain.state.node_registry.is_empty());
+    assert!(chain.consensus.validators().is_empty());
+}

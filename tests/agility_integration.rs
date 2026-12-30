@@ -54,6 +54,7 @@ async fn test_cryptographic_agility_integration() {
         let info = onion.public_info();
         let mut reg = RegisterNodeTx {
             node_id: i as u64,
+            sequence: 1,
             crypto_type: info.crypto_type,
             classical_pk: info.classical_pk_bytes.clone(),
             pqc_pk: info.pqc_pk_bytes.clone(),
@@ -66,7 +67,7 @@ async fn test_cryptographic_agility_integration() {
         let sig = signing_key.sign(&body).unwrap();
         reg.signature = sig.to_bytes();
         bc.add_transaction(Transaction::RegisterNode(reg)).unwrap();
-        let _ = bc.produce_block(&signing_key, i as u64);
+        bc.produce_block(&signing_key, i as u64).unwrap();
 
         let config = NodeConfig {
             node_id: i as u64,
@@ -136,8 +137,13 @@ async fn test_cryptographic_agility_integration() {
             *on_write = new_node;
 
             let info = on_write.public_info();
+            let mut state = states[i].lock().await;
             let mut reg = RegisterNodeTx {
                 node_id: i as u64,
+                sequence: state
+                    .blockchain
+                    .next_registration_sequence(i as u64)
+                    .unwrap(),
                 crypto_type: info.crypto_type,
                 classical_pk: info.classical_pk_bytes.clone(),
                 pqc_pk: info.pqc_pk_bytes.clone(),
@@ -150,7 +156,6 @@ async fn test_cryptographic_agility_integration() {
             let sig = sk.sign(&body).unwrap();
             reg.signature = sig.to_bytes();
 
-            let mut state = states[i].lock().await;
             state.blockchain.add_transaction(Transaction::RegisterNode(reg)).unwrap();
         }
     }
@@ -188,8 +193,13 @@ async fn test_cryptographic_agility_integration() {
 
             // Queue re-registration transaction
             let info = on_write.public_info();
+            let mut state = states[i].lock().await;
             let mut reg = RegisterNodeTx {
                 node_id: i as u64,
+                sequence: state
+                    .blockchain
+                    .next_registration_sequence(i as u64)
+                    .unwrap(),
                 crypto_type: info.crypto_type,
                 classical_pk: info.classical_pk_bytes.clone(),
                 pqc_pk: info.pqc_pk_bytes.clone(),
@@ -202,7 +212,6 @@ async fn test_cryptographic_agility_integration() {
             let sig = sk.sign(&body).unwrap();
             reg.signature = sig.to_bytes();
 
-            let mut state = states[i].lock().await;
             state.blockchain.add_transaction(Transaction::RegisterNode(reg)).unwrap();
         }
     }
@@ -210,7 +219,7 @@ async fn test_cryptographic_agility_integration() {
     // ═══════════════════════════════════════════════════════════════════
     // Phase 4: Verify assertions
     // ═══════════════════════════════════════════════════════════════════
-    
+
     // (a) OnionNode identities changed
     for (i, onion) in onion_nodes.iter().enumerate() {
         let role = assign_node_role(i, pqc_interval_critical);
@@ -226,8 +235,8 @@ async fn test_cryptographic_agility_integration() {
     for (i, state) in states.iter().enumerate() {
         let s = state.lock().await;
         let has_pqc_reg = s.blockchain.pending_txs.iter().any(|tx| {
-            matches!(tx, Transaction::RegisterNode(r) 
-                if r.crypto_type == NodeCryptoTypeTag::Pqc 
+            matches!(tx, Transaction::RegisterNode(r)
+                if r.crypto_type == NodeCryptoTypeTag::Pqc
                     || r.crypto_type == NodeCryptoTypeTag::Hybrid)
         });
         assert!(has_pqc_reg, "Assertion (b): Node {} should have new PQC RegisterNodeTx queued", i);

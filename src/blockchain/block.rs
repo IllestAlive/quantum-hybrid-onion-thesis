@@ -27,7 +27,7 @@ use crate::onion::node::NodeId;
 pub type BlockHash = [u8; 32];
 
 /// Block header containing metadata and the validator's hybrid signature.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BlockHeader {
     /// Sequential block number (0 = genesis)
     pub block_number: u64,
@@ -46,7 +46,7 @@ pub struct BlockHeader {
 }
 
 /// A complete block: header + transactions.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Block {
     pub header: BlockHeader,
     pub transactions: Vec<Transaction>,
@@ -144,10 +144,7 @@ impl Block {
         self.merkle_tree().root() == self.header.merkle_root
     }
 
-    /// Full block validation: signature + merkle root + prev_hash linkage.
-    ///
-    /// The deterministic genesis block (block 0 with empty signature) is
-    /// trusted by convention and skips signature verification.
+    /// Check block integrity. The chain separately binds the signer to the current validator set.
     pub fn validate(&self, expected_prev_hash: &BlockHash) -> BlockchainResult<()> {
         // Check prev_hash linkage
         if &self.header.prev_hash != expected_prev_hash {
@@ -165,15 +162,7 @@ impl Block {
             ));
         }
 
-        // Skip signature verification for deterministic genesis (empty sig + VK)
-        if self.header.block_number == 0 && self.header.signature.is_empty() {
-            return Ok(());
-        }
-
-        // Verify hybrid signature
-        self.verify_signature()?;
-
-        Ok(())
+        self.verify_signature()
     }
 
     /// Create the genesis block (block 0) signed by a specific validator.
@@ -203,15 +192,10 @@ impl Block {
         Ok(block)
     }
 
-    /// Create a deterministic genesis block that is identical across all nodes.
-    ///
-    /// Uses a fixed timestamp and empty validator identity so every node
-    /// independently produces the exact same genesis block. This is the
-    /// "shared starting point" for the network.
+    /// Legacy unsigned fixture. Live chains require a signed genesis.
     pub fn deterministic_genesis() -> Self {
         let genesis_timestamp: i64 = 0; // epoch
         let genesis_validator_id: NodeId = 0;
-        // Empty VK and signature — genesis is trusted by convention
         Self {
             header: BlockHeader {
                 block_number: 0,

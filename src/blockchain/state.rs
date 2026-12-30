@@ -69,6 +69,7 @@ pub struct RegisteredNode {
     pub listen_addr: String,
     /// Block number when this node was registered
     pub registered_at_block: u64,
+    pub sequence: u64,
 }
 
 /// Serializable registered node info for network queries.
@@ -94,7 +95,9 @@ impl From<&RegisteredNode> for RegisteredNodeInfo {
 }
 
 /// In-memory blockchain state derived from applied transactions.
+#[derive(Clone)]
 pub struct ChainState {
+    bootstrap: Option<(NodeId, Vec<u8>)>,
     /// Registered nodes: node_id -> RegisteredNode
     pub node_registry: HashMap<NodeId, RegisteredNode>,
     /// Anchored circuits: circuit_id -> AnchorCircuitTx
@@ -111,6 +114,7 @@ impl ChainState {
     /// Create empty chain state.
     pub fn new() -> Self {
         Self {
+            bootstrap: None,
             node_registry: HashMap::new(),
             circuit_registry: HashMap::new(),
             message_log: HashMap::new(),
@@ -119,49 +123,40 @@ impl ChainState {
         }
     }
 
-    /// Enforce identity continuity for a node (re-)registration.
-    ///
-    /// Once a `node_id` is registered, its long-term hybrid verifying key IS
-    /// its on-chain identity. Threat-adaptive reconfiguration lets a node rotate its
-    /// X25519/ML-KEM key material (`classical_pk`/`pqc_pk`) and `crypto_type`,
-    /// but the verifying key must stay constant. A "self-signed" payload alone
-    /// is signed by whatever key it carries, which gives no continuity of
-    /// identity: anyone able to land a transaction in a block could re-register
-    /// an existing relay's `node_id` with an attacker-controlled verifying key
-    /// and key material (registry poisoning / key substitution), letting them
-    /// decrypt onion layers senders subsequently encapsulate to that relay.
-    ///
-    /// A re-registration is accepted only when its verifying key matches the
-    /// one already on record for this `node_id`; first-time registrations
-    /// always pass. The threat-adaptive re-key path re-signs with the SAME
-    /// long-term `HybridSigningKey`, so legitimate rotation still passes.
-    fn check_register_continuity(&self, reg: &RegisterNodeTx) -> BlockchainResult<()> {
-        if let Some(existing) = self.node_registry.get(&reg.node_id) {
-            if existing.verifying_key.to_bytes() != reg.verifying_key {
-                return Err(BlockchainError::InvalidTransaction(format!(
-                    "node {} re-registration changes its long-term verifying key; \
-                     key substitution is not permitted — a re-registration must be \
-                     signed by the originally registered identity key",
-                    reg.node_id
-                )));
-            }
+    pub(super) fn with_bootstrap(id: NodeId, key: Vec<u8>) -> Self {
+        Self {
+            bootstrap: Some((id, key)),
+            ..Self::new()
         }
-        Ok(())
     }
 
-    /// Validate a transaction against the current state.
-    ///
-    /// Checks constraints like: no duplicate node IDs, referenced nodes must exist.
+    fn validate_registration(&self, reg: &RegisterNodeTx) -> BlockchainResult<()> {
+        let current = self.node_registry.get(&reg.node_id);
+        let last = current.map_or(0, |node| node.sequence);
+        reg.check_sequence(last)?;
+
+        // The genesis signer already has an identity before its first relay registration.
+        let expected = match current {
+            Some(node) => Some(node.verifying_key.to_bytes()),
+            None => self
+                .bootstrap
+                .as_ref()
+                .filter(|(id, _)| *id == reg.node_id)
+                .map(|(_, key)| key.clone()),
+        };
+        if expected.is_some_and(|key| key != reg.verifying_key) {
+            return Err(BlockchainError::InvalidTransaction(format!(
+                "Signing identity changed for node {}",
+                reg.node_id
+            )));
+        }
+        reg.verify_signature()
+    }
+
+    /// Check signatures and references against the state just before this transaction.
     pub fn validate_tx(&self, tx: &Transaction) -> BlockchainResult<()> {
         match tx {
-            Transaction::RegisterNode(reg) => {
-                // The registration payload must be self-signed by the hybrid
-                // verifying key embedded in it, and (if the node_id already
-                // exists) must preserve that node's long-term identity key.
-                reg.verify_signature()?;
-                self.check_register_continuity(reg)?;
-                Ok(())
-            }
+            Transaction::RegisterNode(reg) => self.validate_registration(reg),
             Transaction::AnchorCircuit(anchor) => {
                 // All referenced nodes must be registered
                 for &node_id in &anchor.node_ids {
@@ -188,24 +183,16 @@ impl ChainState {
         }
     }
 
-    /// Apply a single transaction to update state.
-    ///
-    /// The transaction should be validated first via `validate_tx()`.
+    /// Validate and apply a single transaction, including during block replay.
     pub fn apply_tx(
         &mut self,
         tx: &Transaction,
         current_block: u64,
     ) -> BlockchainResult<()> {
+        // A peer's block may be the first time we see this transaction.
+        self.validate_tx(tx)?;
         match tx {
             Transaction::RegisterNode(reg) => {
-                // Authoritative identity-continuity enforcement. `receive_block`
-                // applies a peer's transactions through `apply_tx` WITHOUT going
-                // through `validate_tx`, so a Byzantine block producer could
-                // otherwise smuggle a key-substitution registration past the
-                // mempool check. Re-check here so the invariant holds on every
-                // path that mutates the registry.
-                self.check_register_continuity(reg)?;
-
                 let vk = HybridVerifyingKey::from_bytes(&reg.verifying_key)
                     .map_err(|e| BlockchainError::InvalidTransaction(format!("Invalid VK: {e}")))?;
 
@@ -226,6 +213,7 @@ impl ChainState {
                         verifying_key: vk,
                         listen_addr: reg.listen_addr.clone(),
                         registered_at_block: current_block,
+                        sequence: reg.sequence,
                     },
                 );
 
@@ -318,7 +306,7 @@ mod tests {
         sk: &HybridSigningKey,
         node_id: NodeId,
     ) -> Transaction {
-        make_register_tx_with_classical_pk(sk, node_id, vec![0u8; 32])
+        make_register_tx_with_classical_pk(sk, node_id, vec![0u8; 32], 1)
     }
 
     /// Build a self-signed RegisterNode tx with caller-chosen X25519 material.
@@ -328,10 +316,12 @@ mod tests {
         sk: &HybridSigningKey,
         node_id: NodeId,
         classical_pk: Vec<u8>,
+        sequence: u64,
     ) -> Transaction {
         let vk = sk.verifying_key();
         let mut reg = RegisterNodeTx {
             node_id,
+            sequence,
             crypto_type: NodeCryptoTypeTag::Classical,
             classical_pk,
             pqc_pk: None,
@@ -372,7 +362,7 @@ mod tests {
 
         // Threat-adaptive reconfiguration: re-registration under the SAME
         // long-term identity key is accepted (overwrites, not duplicates).
-        let tx2 = make_register_tx(&sk, 1);
+        let tx2 = make_register_tx_with_classical_pk(&sk, 1, vec![0u8; 32], 2);
         assert!(
             state.validate_tx(&tx2).is_ok(),
             "Same-key re-registration must be accepted"
@@ -391,12 +381,12 @@ mod tests {
         let sk = HybridSigningKey::generate().unwrap();
         let mut state = ChainState::new();
 
-        let tx1 = make_register_tx_with_classical_pk(&sk, 7, vec![0xAAu8; 32]);
+        let tx1 = make_register_tx_with_classical_pk(&sk, 7, vec![0xAAu8; 32], 1);
         state.validate_tx(&tx1).unwrap();
         state.apply_tx(&tx1, 1).unwrap();
 
         // Re-key: different X25519 material, but signed by the same identity key.
-        let tx2 = make_register_tx_with_classical_pk(&sk, 7, vec![0xBBu8; 32]);
+        let tx2 = make_register_tx_with_classical_pk(&sk, 7, vec![0xBBu8; 32], 2);
         state
             .validate_tx(&tx2)
             .expect("Re-key under the same identity key must be accepted");
@@ -419,7 +409,7 @@ mod tests {
         let attacker = HybridSigningKey::generate().unwrap();
         let mut state = ChainState::new();
 
-        let honest_tx = make_register_tx_with_classical_pk(&honest, 3, vec![0x11u8; 32]);
+        let honest_tx = make_register_tx_with_classical_pk(&honest, 3, vec![0x11u8; 32], 1);
         state.validate_tx(&honest_tx).unwrap();
         state.apply_tx(&honest_tx, 1).unwrap();
 
@@ -427,7 +417,7 @@ mod tests {
         // own key and key material. The payload's signature is internally
         // valid, so verify_signature() alone would pass — the continuity check
         // must reject it.
-        let attack_tx = make_register_tx_with_classical_pk(&attacker, 3, vec![0x22u8; 32]);
+        let attack_tx = make_register_tx_with_classical_pk(&attacker, 3, vec![0x22u8; 32], 2);
         let err = state
             .validate_tx(&attack_tx)
             .expect_err("Key substitution on an existing node_id must be rejected");
@@ -446,21 +436,18 @@ mod tests {
         );
     }
 
-    /// `apply_tx` is the path a peer's block takes via `receive_block`, which
-    /// does NOT run `validate_tx`. The identity-continuity invariant must hold
-    /// there too, so a Byzantine block producer cannot smuggle a key
-    /// substitution past the mempool check.
+    /// The same check must hold for a direct state transition.
     #[test]
     fn test_key_substitution_rejected_on_apply() {
         let honest = HybridSigningKey::generate().unwrap();
         let attacker = HybridSigningKey::generate().unwrap();
         let mut state = ChainState::new();
 
-        let honest_tx = make_register_tx_with_classical_pk(&honest, 5, vec![0x11u8; 32]);
+        let honest_tx = make_register_tx_with_classical_pk(&honest, 5, vec![0x11u8; 32], 1);
         state.apply_tx(&honest_tx, 1).unwrap();
 
         // Apply (not just validate) an attacker re-registration for node 5.
-        let attack_tx = make_register_tx_with_classical_pk(&attacker, 5, vec![0x22u8; 32]);
+        let attack_tx = make_register_tx_with_classical_pk(&attacker, 5, vec![0x22u8; 32], 2);
         let err = state
             .apply_tx(&attack_tx, 2)
             .expect_err("apply_tx must reject key substitution on an existing node_id");
@@ -478,7 +465,7 @@ mod tests {
         );
 
         // A same-identity re-key still applies cleanly on this path.
-        let rekey_tx = make_register_tx_with_classical_pk(&honest, 5, vec![0x33u8; 32]);
+        let rekey_tx = make_register_tx_with_classical_pk(&honest, 5, vec![0x33u8; 32], 2);
         state
             .apply_tx(&rekey_tx, 3)
             .expect("Same-identity re-key must apply on the block path");

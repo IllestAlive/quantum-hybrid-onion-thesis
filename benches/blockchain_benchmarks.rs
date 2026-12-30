@@ -36,6 +36,7 @@ fn chain_with_pending_txs(n: usize) -> (Blockchain, HybridSigningKey) {
         let info = onion.public_info();
         let mut reg = RegisterNodeTx {
             node_id: i as u64,
+            sequence: 1,
             crypto_type: info.crypto_type,
             classical_pk: info.classical_pk_bytes.clone(),
             pqc_pk: info.pqc_pk_bytes.clone(),
@@ -170,6 +171,7 @@ fn bench_tx_throughput(c: &mut Criterion) {
                     let info = onion.public_info();
                     let mut reg = RegisterNodeTx {
                         node_id: i,
+                        sequence: 1,
                         crypto_type: info.crypto_type,
                         classical_pk: info.classical_pk_bytes.clone(),
                         pqc_pk: info.pqc_pk_bytes.clone(),
@@ -230,6 +232,7 @@ fn bench_agility_rekey(c: &mut Criterion) {
             let info = pqc_node.public_info();
             let mut reg = RegisterNodeTx {
                 node_id: 0,
+                sequence: 1,
                 crypto_type: info.crypto_type,
                 classical_pk: info.classical_pk_bytes.clone(),
                 pqc_pk: info.pqc_pk_bytes.clone(),
@@ -253,6 +256,7 @@ fn bench_agility_rekey(c: &mut Criterion) {
             let info = classical_node.public_info();
             let mut reg = RegisterNodeTx {
                 node_id: 0,
+                sequence: 1,
                 crypto_type: info.crypto_type,
                 classical_pk: info.classical_pk_bytes.clone(),
                 pqc_pk: info.pqc_pk_bytes.clone(),

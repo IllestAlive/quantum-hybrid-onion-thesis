@@ -6,8 +6,8 @@
 //! - **AnchorCircuit**: An onion circuit is recorded for audit purposes
 //! - **SendMessage**: A message hash is anchored (never the plaintext)
 //!
-//! Each transaction that modifies state is signed with a hybrid signature
-//! (ML-DSA-65 + ECDSA). Transaction hashes use SHA-256 over their JSON
+//! Registrations and circuit anchors carry hybrid signatures. Message records
+//! have no sender signature. Transaction hashes use SHA-256 over their JSON
 //! serialization for Merkle tree inclusion.
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,7 @@ use crate::onion::node::{NodeCryptoTypeTag, NodeId};
 pub type TxHash = [u8; 32];
 
 /// A blockchain transaction.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Transaction {
     /// A node registers itself on-chain with its public keys.
     RegisterNode(RegisterNodeTx),
@@ -37,9 +37,11 @@ pub enum Transaction {
 /// classical public key, PQC public key (if applicable), hybrid verifying key,
 /// and network address. The transaction is signed with the node's hybrid
 /// signing key to prove ownership.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RegisterNodeTx {
     pub node_id: NodeId,
+    /// Positive, strictly increasing per relay. Signed together with the new keys.
+    pub sequence: u64,
     pub crypto_type: NodeCryptoTypeTag,
     /// X25519 public key bytes (32 bytes, always present)
     pub classical_pk: Vec<u8>,
@@ -59,7 +61,7 @@ pub struct RegisterNodeTx {
 ///
 /// Records the metadata of an onion circuit on-chain for auditability.
 /// The actual routing path is hashed — no traffic data is revealed.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AnchorCircuitTx {
     /// Unique circuit identifier (random 32 bytes)
     pub circuit_id: [u8; 32],
@@ -81,7 +83,7 @@ pub struct AnchorCircuitTx {
 ///
 /// Records only the SHA-256 hash of a message that was routed through
 /// the onion network. The blockchain is an audit trail, not a message store.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SendMessageTx {
     /// SHA-256 hash of the plaintext message
     pub message_hash: [u8; 32],
@@ -116,6 +118,17 @@ impl Transaction {
 }
 
 impl RegisterNodeTx {
+    pub(crate) fn check_sequence(&self, last: u64) -> BlockchainResult<()> {
+        if self.sequence <= last {
+            return Err(BlockchainError::StaleRegistration {
+                node_id: self.node_id,
+                last,
+                received: self.sequence,
+            });
+        }
+        Ok(())
+    }
+
     /// Create the signable body of this transaction (all fields except signature).
     ///
     /// This is what gets signed and verified.
@@ -123,6 +136,7 @@ impl RegisterNodeTx {
         // Create a copy without the signature field for hashing
         let signable = serde_json::json!({
             "node_id": self.node_id,
+            "sequence": self.sequence,
             "crypto_type": self.crypto_type,
             "classical_pk": hex::encode(&self.classical_pk),
             "pqc_pk": self.pqc_pk.as_ref().map(|pk| hex::encode(pk)),
@@ -185,6 +199,7 @@ mod tests {
         let vk = signing_key.verifying_key();
         let mut tx = RegisterNodeTx {
             node_id,
+            sequence: 1,
             crypto_type: NodeCryptoTypeTag::Classical,
             classical_pk: vec![0u8; 32],
             pqc_pk: None,
@@ -232,6 +247,7 @@ mod tests {
         let vk2 = sk2.verifying_key();
         let mut tx = RegisterNodeTx {
             node_id: 1,
+            sequence: 1,
             crypto_type: NodeCryptoTypeTag::Classical,
             classical_pk: vec![0u8; 32],
             pqc_pk: None,

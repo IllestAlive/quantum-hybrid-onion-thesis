@@ -20,15 +20,18 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tokio::time::{interval, Duration};
 
+use crate::blockchain::block::Block;
 use crate::blockchain::chain::Blockchain;
 use crate::blockchain::transaction::{RegisterNodeTx, Transaction};
 use crate::crypto::hybrid::NodeCryptoType;
 use crate::crypto::hybrid_sig::HybridSigningKey;
-use crate::error::{BlockchainError, NetworkError};
+use crate::error::{BlockchainError, BlockchainResult, NetworkError};
 use crate::network::peer::PeerManager;
 use crate::network::protocol::{read_message, write_message, NetMessage};
 use crate::onion::message::{unwrap_layer, UnwrapResult};
-use crate::onion::node::{assign_node_role, NodeCryptoTypeTag, NodeId, OnionNode};
+#[cfg(test)]
+use crate::onion::node::NodeCryptoTypeTag;
+use crate::onion::node::{assign_node_role, NodeId, OnionNode};
 
 /// Configuration for a blockchain node.
 #[derive(Clone, Debug)]
@@ -101,6 +104,48 @@ pub fn decode_onion_layer(data: &[u8]) -> Result<(String, Vec<u8>), NetworkError
     Ok((next_hop, inner))
 }
 
+async fn request_chain(addr: &str) -> Result<Vec<Block>, NetworkError> {
+    let mut stream = tokio::net::TcpStream::connect(addr).await?;
+    write_message(&mut stream, &NetMessage::RequestChainSync).await?;
+    match read_message(&mut stream).await? {
+        Some(NetMessage::ChainSyncResponse { blocks }) => Ok(blocks),
+        _ => Err(NetworkError::ProtocolError(
+            "Expected chain sync response".into(),
+        )),
+    }
+}
+
+async fn start_chain(
+    config: &NodeConfig,
+    signing_key: &HybridSigningKey,
+) -> Result<Blockchain, Box<dyn std::error::Error>> {
+    if config.node_id == 0 || config.peer_ports.is_empty() {
+        return Ok(Blockchain::new(signing_key, config.node_id)?);
+    }
+
+    // Only this outbound connection to the configured seed can establish trust.
+    // Never learn a new genesis from unsolicited gossip or a longer fork.
+    let seed = &config.peer_addrs()[0];
+    for _ in 0..10 {
+        match tokio::time::timeout(Duration::from_secs(2), request_chain(seed)).await {
+            Ok(Ok(blocks)) => {
+                let genesis = blocks.first().ok_or_else(|| {
+                    BlockchainError::InvalidBlock("Missing bootstrap genesis".into())
+                })?;
+                let mut chain = Blockchain::from_trusted_genesis(genesis.clone())?;
+                chain.sync_chain(blocks)?;
+                return Ok(chain);
+            }
+            Ok(Err(NetworkError::Io(e))) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok(Err(err)) => return Err(err.into()),
+            Err(_) => return Err(format!("Bootstrap timeout at {seed}").into()),
+        }
+    }
+    Err(format!("Could not reach bootstrap node at {seed}").into())
+}
+
 /// Run a blockchain node.
 ///
 /// This is the main entry point for a node process. It:
@@ -120,8 +165,7 @@ pub async fn run_node(config: NodeConfig) -> Result<(), Box<dyn std::error::Erro
     let signing_key = HybridSigningKey::generate()
         .map_err(|e| format!("Key generation failed: {e}"))?;
 
-    // Initialize blockchain with deterministic genesis (same on all nodes)
-    let blockchain = Blockchain::new_with_deterministic_genesis();
+    let blockchain = start_chain(&config, &signing_key).await?;
 
     let signing_key = Arc::new(signing_key);
 
@@ -193,30 +237,24 @@ pub async fn run_node(config: NodeConfig) -> Result<(), Box<dyn std::error::Erro
             }
         }
 
-        // After connecting to peers, request chain sync from the first reachable peer
-        for peer_addr in config_clone.peer_addrs() {
-            if let Ok(mut stream) = tokio::net::TcpStream::connect(&peer_addr).await {
-                if crate::network::protocol::write_message(&mut stream, &NetMessage::RequestChainSync).await.is_ok() {
-                    log::info!("Node {}: requested chain sync from {}", config_clone.node_id, peer_addr);
-                    // Await the response on the SAME stream before it drops!
-                    if let Ok(Some(resp)) = crate::network::protocol::read_message(&mut stream).await {
-                        let _ = handle_message(
-                            config_clone.node_id,
-                            resp,
-                            &state_clone,
-                            &pm_clone,
-                            &on_clone,
-                            &sk_clone,
-                            &mut stream,
-                        ).await;
+        // Catch up on blocks produced between startup and the Hello exchange.
+        if config_clone.node_id != 0 {
+            if let Some(seed) = config_clone.peer_addrs().first() {
+                if let Ok(Ok(blocks)) =
+                    tokio::time::timeout(Duration::from_secs(2), request_chain(seed)).await
+                {
+                    let mut s = state_clone.lock().await;
+                    if blocks.len() > s.blockchain.blocks.len() {
+                        if let Err(e) = s.blockchain.sync_chain(blocks) {
+                            log::warn!("Rejected startup sync: {e}");
+                        }
                     }
-                    break;
                 }
             }
         }
 
         // Register self on-chain and broadcast to peers
-        match register_self(&state_clone, &sk_clone, &on_clone, &config_clone).await {
+        match register_self(&state_clone, &sk_clone, &on_clone).await {
             Ok(tx) => {
                 // Broadcast registration to all known peers
                 pm_clone.broadcast(&NetMessage::NewTransaction(tx.clone())).await;
@@ -355,11 +393,7 @@ async fn handle_message(
             let block_hash = block.hash();
             let mut s = state.lock().await;
 
-            // Dedupe: a full-mesh network re-broadcasts every block from
-            // every peer. Without this check each block triggers a WARN
-            // storm ("Expected #N+1, got #N") because the producer sees
-            // its own block bounce back. First sighting wins; all later
-            // copies are dropped silently and NOT re-gossiped.
+            // A block can come back through several peers after we accept it.
             if s.seen_blocks.get(&block_hash).is_some() {
                 drop(s);
                 log::debug!(
@@ -368,10 +402,11 @@ async fn handle_message(
                 );
                 return Ok(());
             }
-            // First sighting — record in the LRU cache before processing.
-            s.seen_blocks.put(block_hash, ());
-
             let result = s.blockchain.receive_block(block.clone());
+            // The signature isn't part of the header hash. Cache only verified blocks.
+            if result.is_ok() {
+                s.seen_blocks.put(block_hash, ());
+            }
             let height = s.blockchain.height();
             drop(s); // release lock before network I/O
 
@@ -414,58 +449,15 @@ async fn handle_message(
             );
             let mut s = state.lock().await;
 
-            // If the received chain is longer, accept their genesis and replay
-            if blocks.len() as u64 > s.blockchain.height() && !blocks.is_empty() {
-                // Start a fresh state and replay all received blocks
-                let mut new_blocks = vec![blocks[0].clone()];
-                let mut new_state = crate::blockchain::state::ChainState::new();
-                let mut new_consensus = crate::blockchain::consensus::PoAConsensus::new();
-                let mut valid = true;
-
-                for block in blocks.iter().skip(1) {
-                    // Validate linkage
-                    let prev_hash = new_blocks.last().unwrap().hash();
-                    if let Err(e) = block.validate(&prev_hash) {
-                        log::warn!(
-                            "Node {}: chain sync block #{} invalid: {}",
-                            node_id, block.header.block_number, e
-                        );
-                        valid = false;
-                        break;
-                    }
-
-                    // Apply transactions
-                    for tx in &block.transactions {
-                        if let Err(e) = new_state.apply_tx(tx, block.header.block_number) {
-                            log::warn!(
-                                "Node {}: chain sync tx apply failed: {}",
-                                node_id, e
-                            );
-                            valid = false;
-                            break;
-                        }
-                        if let Transaction::RegisterNode(reg) = tx {
-                            new_consensus.add_validator(reg.node_id);
-                        }
-                    }
-                    if !valid {
-                        break;
-                    }
-
-                    new_state.height = block.header.block_number + 1;
-                    new_blocks.push(block.clone());
-                }
-
-                if valid {
-                    s.blockchain.blocks = new_blocks;
-                    s.blockchain.state = new_state;
-                    s.blockchain.consensus = new_consensus;
-                    s.blockchain.pending_txs.clear();
-                    log::info!(
-                        "Node {}: chain synced to height {}",
-                        node_id, s.blockchain.height()
-                    );
-                }
+            if blocks.len() > s.blockchain.blocks.len() {
+                s.blockchain
+                    .sync_chain(blocks)
+                    .map_err(|e| NetworkError::ProtocolError(format!("Invalid chain: {e}")))?;
+                log::info!(
+                    "Node {}: chain synced to height {}",
+                    node_id,
+                    s.blockchain.height()
+                );
             }
             Ok(())
         }
@@ -566,75 +558,35 @@ async fn handle_message(
                 return Ok(()); // Already processed, prevent infinite gossip loops
             }
             
-            log::info!("Node {}: changing threat level to {:?}", node_id, level);
-            s.blockchain.state.threat_level = level.clone();
-            s.config.pqc_interval = level.pqc_interval();
-            
-            let required_role = assign_node_role(node_id as usize, s.config.pqc_interval);
-            let mut on_write = onion_node.write().await;
-            
-            if on_write.crypto_type != required_role {
-                log::warn!("Node {}: Threat-adaptive reconfiguration triggered! Target role {:?}", node_id, required_role);
-                
-                // Fallible keygen for PQC/Hybrid: never panic a live validator.
-                // If generation fails (e.g. liboqs OOM), log and keep the
-                // previous identity — the node stays online with its old keys.
-                let new_node_result: Result<OnionNode, crate::error::CryptoError> =
-                    match required_role {
-                        NodeCryptoType::Classical => Ok(OnionNode::new_classical(node_id)),
-                        NodeCryptoType::Pqc => OnionNode::new_pqc(node_id),
-                        NodeCryptoType::Hybrid => OnionNode::new_hybrid(node_id),
-                    };
-                let new_node = match new_node_result {
-                    Ok(n) => n,
-                    Err(e) => {
-                        log::error!(
-                            "Node {}: cryptographic agility key rotation FAILED ({:?}): {} — keeping previous identity",
-                            node_id, required_role, e
-                        );
-                        drop(on_write);
-                        drop(s);
-                        // Still gossip the threat-level change so peers converge,
-                        // even though this node could not rotate its own keys.
-                        peer_manager.broadcast(&NetMessage::SetThreatLevel(level)).await;
-                        return Ok(());
-                    }
-                };
-                *on_write = new_node;
-                
-                let info = on_write.public_info();
-                let crypto_type = info.crypto_type;
-                let vk = signing_key.verifying_key();
-                
-                let mut reg = crate::blockchain::transaction::RegisterNodeTx {
-                    node_id,
-                    crypto_type,
-                    classical_pk: info.classical_pk_bytes.clone(),
-                    pqc_pk: info.pqc_pk_bytes.clone(),
-                    verifying_key: vk.to_bytes(),
-                    listen_addr: s.config.listen_addr(),
-                    timestamp: chrono::Utc::now().timestamp_millis(),
-                    signature: vec![],
-                };
-                
-                let body = reg.signable_bytes();
-                if let Ok(sig) = signing_key.sign(&body) {
-                    reg.signature = sig.to_bytes();
-                    let tx = crate::blockchain::transaction::Transaction::RegisterNode(reg);
-                    let _ = s.blockchain.add_transaction(tx.clone());
-                    drop(s); // Drop state lock
-                    drop(on_write); // Drop write lock
-                    peer_manager.broadcast(&NetMessage::NewTransaction(tx)).await;
-                } else {
-                    drop(s);
-                    drop(on_write);
-                }
+            let role = assign_node_role(node_id as usize, level.pqc_interval());
+            let mut onion = onion_node.write().await;
+            let rotation = if onion.crypto_type == role {
+                None
             } else {
-                drop(on_write);
-                drop(s);
+                let next = match role {
+                    NodeCryptoType::Classical => Ok(OnionNode::new_classical(node_id)),
+                    NodeCryptoType::Pqc => OnionNode::new_pqc(node_id),
+                    NodeCryptoType::Hybrid => OnionNode::new_hybrid(node_id),
+                }
+                .map_err(|e| NetworkError::ProtocolError(format!("Key rotation failed: {e}")))?;
+
+                // Keep the old keys usable if signing or queueing the update fails.
+                let tx = queue_registration(&mut s, signing_key, &next).map_err(|e| {
+                    NetworkError::ProtocolError(format!("Registration failed: {e}"))
+                })?;
+                *onion = next;
+                Some(tx)
+            };
+            s.blockchain.state.threat_level = level;
+            s.config.pqc_interval = level.pqc_interval();
+            drop(onion);
+            drop(s);
+
+            if let Some(tx) = rotation {
+                peer_manager
+                    .broadcast(&NetMessage::NewTransaction(tx))
+                    .await;
             }
-            
-            // Gossip the threat level change to the rest of the network!
             peer_manager.broadcast(&NetMessage::SetThreatLevel(level)).await;
             Ok(())
         }
@@ -692,45 +644,39 @@ async fn handle_message(
     }
 }
 
-/// Register this node on the blockchain.
-/// Returns the registration transaction for broadcasting to peers.
-async fn register_self(
-    state: &Arc<Mutex<NodeState>>,
-    signing_key: &Arc<HybridSigningKey>,
-    onion_node: &Arc<tokio::sync::RwLock<OnionNode>>,
-    config: &NodeConfig,
-) -> Result<Transaction, Box<dyn std::error::Error + Send + Sync>> {
-    let vk = signing_key.verifying_key();
-    let on_read = onion_node.read().await;
-    let info = on_read.public_info();
-    let crypto_type: NodeCryptoTypeTag = info.crypto_type;
-
+/// Hold the state lock from sequence allocation through insertion. Startup and
+/// a policy change can otherwise sign two different registrations with the same number.
+fn queue_registration(
+    state: &mut NodeState,
+    signing_key: &HybridSigningKey,
+    onion: &OnionNode,
+) -> BlockchainResult<Transaction> {
+    let info = onion.public_info();
     let mut reg = RegisterNodeTx {
-        node_id: config.node_id,
-        crypto_type,
-        classical_pk: info.classical_pk_bytes.clone(),
-        pqc_pk: info.pqc_pk_bytes.clone(),
-        verifying_key: vk.to_bytes(),
-        listen_addr: config.listen_addr(),
+        node_id: info.id,
+        sequence: state.blockchain.next_registration_sequence(info.id)?,
+        crypto_type: info.crypto_type,
+        classical_pk: info.classical_pk_bytes,
+        pqc_pk: info.pqc_pk_bytes,
+        verifying_key: signing_key.verifying_key().to_bytes(),
+        listen_addr: state.config.listen_addr(),
         timestamp: chrono::Utc::now().timestamp_millis(),
         signature: vec![],
     };
-
-    let body = reg.signable_bytes();
-    let sig = signing_key.sign(&body)
-        .map_err(|e| format!("Signing failed: {e}"))?;
-    reg.signature = sig.to_bytes();
-
+    reg.signature = signing_key.sign(&reg.signable_bytes())?.to_bytes();
     let tx = Transaction::RegisterNode(reg);
-    let mut s = state.lock().await;
-    s.blockchain.add_transaction(tx.clone())?;
-
-    log::info!(
-        "Node {}: self-registration transaction queued",
-        config.node_id
-    );
-
+    state.blockchain.add_transaction(tx.clone())?;
     Ok(tx)
+}
+
+async fn register_self(
+    state: &Mutex<NodeState>,
+    signing_key: &HybridSigningKey,
+    onion_node: &tokio::sync::RwLock<OnionNode>,
+) -> BlockchainResult<Transaction> {
+    let mut s = state.lock().await;
+    let onion = onion_node.read().await;
+    queue_registration(&mut s, signing_key, &onion)
 }
 
 #[cfg(test)]
@@ -774,7 +720,7 @@ mod tests {
             seen_transactions: LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
         }));
 
-        let tx = register_self(&state, &signing_key, &onion, &config).await.unwrap();
+        let tx = register_self(&state, &signing_key, &onion).await.unwrap();
 
         let s = state.lock().await;
         assert_eq!(s.blockchain.pending_txs.len(), 1);
@@ -936,7 +882,7 @@ mod tests {
         // Node 0 starts classical; raising threat to Critical must flip its
         // onion identity to PQC and broadcast a re-registration transaction.
         let signing_key = Arc::new(HybridSigningKey::generate().unwrap());
-        let blockchain = Blockchain::new_with_deterministic_genesis();
+        let blockchain = Blockchain::new(&signing_key, 0).unwrap();
         let config = NodeConfig {
             node_id: 0,
             port: 0,
@@ -965,6 +911,14 @@ mod tests {
         let mut client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _server = accept.await.unwrap();
 
+        let first = register_self(&state, &signing_key, &onion).await.unwrap();
+        state
+            .lock()
+            .await
+            .blockchain
+            .produce_block(&signing_key, 0)
+            .unwrap();
+
         // Dispatch SetThreatLevel(Critical) through the real handler
         handle_message(
             0,
@@ -978,20 +932,18 @@ mod tests {
         .await
         .unwrap();
 
-        // Threat level + pqc_interval must have been updated in state
         {
-            let s = state.lock().await;
+            let mut s = state.lock().await;
             assert_eq!(s.blockchain.state.threat_level, ThreatLevel::Critical);
             assert_eq!(s.config.pqc_interval, 1);
-            // A new RegisterNode transaction must have been queued with PQC keys
-            assert!(
-                s.blockchain.pending_txs.iter().any(|tx| matches!(
-                    tx,
-                    Transaction::RegisterNode(r)
-                        if r.crypto_type == NodeCryptoTypeTag::Pqc
-                )),
-                "Threat-adaptive reconfiguration must queue a new PQC RegisterNode tx"
-            );
+            s.blockchain.produce_block(&signing_key, 0).unwrap();
+            let registered = &s.blockchain.state.node_registry[&0];
+            assert_eq!(registered.sequence, 2);
+            assert_eq!(registered.info.crypto_type, NodeCryptoTypeTag::Pqc);
+            assert!(matches!(
+                s.blockchain.add_transaction(first),
+                Err(BlockchainError::StaleRegistration { .. })
+            ));
         }
 
         // Onion identity must have rotated to PQC
@@ -1002,25 +954,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_duplicate_block_is_dropped_silently() {
-        // A block delivered twice must only be processed once. The
-        // second delivery must be short-circuited by the seen_blocks
-        // cache BEFORE `receive_block` is ever called — that is the
-        // entire point of the fix for the gossip storm.
-        //
-        // We don't care whether `receive_block` accepts or rejects the
-        // first copy in this test; we only assert:
-        //   (1) the dedupe cache records exactly one entry, and
-        //   (2) that entry is the hash of the block we fed in.
-        use crate::blockchain::block::Block;
-
         let signing_key = Arc::new(HybridSigningKey::generate().unwrap());
-        let mut producer = Blockchain::new(&*signing_key, 0).unwrap();
+        let mut producer = Blockchain::new(&signing_key, 0).unwrap();
         let block: Block = producer.produce_block(&signing_key, 0).unwrap();
         let block_hash = block.hash();
 
-        // Peer node with independent state — its blockchain will reject
-        // the block (different genesis), but the dedupe cache must still
-        // record the hash exactly once across both deliveries.
+        let receiver = Blockchain::from_trusted_genesis(producer.blocks[0].clone()).unwrap();
         let config = NodeConfig {
             node_id: 1,
             port: 0,
@@ -1029,7 +968,7 @@ mod tests {
             block_interval_ms: 60_000,
         };
         let state = Arc::new(Mutex::new(NodeState {
-            blockchain: Blockchain::new_with_deterministic_genesis(),
+            blockchain: receiver,
             config: config.clone(),
             seen_blocks: LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
             seen_transactions: LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
@@ -1044,34 +983,23 @@ mod tests {
         let mut client_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         let _server = accept.await.unwrap();
 
-        // First delivery — reaches receive_block (may accept or reject)
-        handle_message(
-            1,
-            NetMessage::NewBlock(block.clone()),
-            &state,
-            &pm,
-            &onion,
-            &signing_key,
-            &mut client_stream,
-        )
-        .await
-        .unwrap();
-
-        // Second delivery of the SAME block — must short-circuit via the
-        // seen_blocks guard and return Ok(()) silently
-        handle_message(
-            1,
-            NetMessage::NewBlock(block.clone()),
-            &state,
-            &pm,
-            &onion,
-            &signing_key,
-            &mut client_stream,
-        )
-        .await
-        .unwrap();
-
+        let mut invalid = block.clone();
+        invalid.header.signature.clear();
+        for candidate in [invalid, block.clone(), block] {
+            handle_message(
+                1,
+                NetMessage::NewBlock(candidate),
+                &state,
+                &pm,
+                &onion,
+                &signing_key,
+                &mut client_stream,
+            )
+            .await
+            .unwrap();
+        }
         let s = state.lock().await;
+        assert_eq!(s.blockchain.height(), 2);
         assert_eq!(
             s.seen_blocks.len(),
             1,
@@ -1089,7 +1017,7 @@ mod tests {
         use crate::blockchain::state::ThreatLevel;
 
         let signing_key = Arc::new(HybridSigningKey::generate().unwrap());
-        let blockchain = Blockchain::new_with_deterministic_genesis();
+        let blockchain = Blockchain::new(&signing_key, 0).unwrap();
         let config = NodeConfig {
             node_id: 0,
             port: 0,

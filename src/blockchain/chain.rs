@@ -13,11 +13,13 @@
 //! 3. `produce_block()` creates a new block from pending transactions
 //! 4. `receive_block()` validates and appends externally-received blocks
 
+use std::collections::HashSet;
+
 use crate::blockchain::block::{Block, BlockHash};
 use crate::blockchain::consensus::PoAConsensus;
 use crate::blockchain::merkle::{MerkleProof, MerkleTree};
 use crate::blockchain::state::ChainState;
-use crate::blockchain::transaction::Transaction;
+use crate::blockchain::transaction::{RegisterNodeTx, Transaction};
 use crate::crypto::hybrid_sig::HybridSigningKey;
 use crate::error::{BlockchainError, BlockchainResult};
 use crate::onion::node::NodeId;
@@ -35,161 +37,178 @@ pub struct Blockchain {
 }
 
 impl Blockchain {
-    /// Create a new blockchain with a signed genesis block.
-    ///
-    /// The genesis validator signs block 0 with their hybrid key.
-    /// The genesis block has no transactions and prev_hash = [0; 32].
-    /// Use this for single-process testing where one key controls genesis.
+    /// Start a new network. Joining nodes pin this signed genesis at startup.
     pub fn new(
         genesis_signing_key: &HybridSigningKey,
         genesis_validator_id: NodeId,
     ) -> BlockchainResult<Self> {
-        let genesis = Block::genesis(genesis_signing_key, genesis_validator_id)?;
+        Self::from_trusted_genesis(Block::genesis(genesis_signing_key, genesis_validator_id)?)
+    }
 
-        log::info!(
-            "Blockchain initialized with genesis block (hash: {})",
-            hex::encode(genesis.hash()),
+    /// The caller must obtain this block from a trusted source. A self-signature
+    /// alone can't tell us which network we meant to join.
+    pub fn from_trusted_genesis(genesis: Block) -> BlockchainResult<Self> {
+        if genesis.header.block_number != 0
+            || !genesis.transactions.is_empty()
+            || genesis.header.signature.is_empty()
+        {
+            return Err(BlockchainError::InvalidBlock(
+                "Expected a signed, empty genesis".into(),
+            ));
+        }
+        genesis.validate(&[0; 32])?;
+        let state = ChainState::with_bootstrap(
+            genesis.header.validator_id,
+            genesis.header.validator_vk.clone(),
         );
-
         Ok(Self {
             blocks: vec![genesis],
-            state: ChainState::new(),
+            state,
             consensus: PoAConsensus::new(),
             pending_txs: Vec::new(),
         })
     }
 
-    /// Create a new blockchain with a deterministic genesis block.
-    ///
-    /// All nodes in the network produce the identical genesis block,
-    /// so they share the same chain starting point.
-    pub fn new_with_deterministic_genesis() -> Self {
-        let genesis = Block::deterministic_genesis();
-
-        log::info!(
-            "Blockchain initialized with deterministic genesis (hash: {})",
-            hex::encode(genesis.hash()),
-        );
-
-        Self {
-            blocks: vec![genesis],
-            state: ChainState::new(),
-            consensus: PoAConsensus::new(),
-            pending_txs: Vec::new(),
-        }
+    fn pending_registration(&self, id: NodeId) -> Option<&RegisterNodeTx> {
+        self.pending_txs.iter().rev().find_map(|tx| match tx {
+            Transaction::RegisterNode(reg) if reg.node_id == id => Some(reg),
+            _ => None,
+        })
     }
 
-    /// Add a transaction to the pending pool after validation.
+    /// Two policy changes can arrive before the next block. Count both.
+    pub fn next_registration_sequence(&self, id: NodeId) -> BlockchainResult<u64> {
+        let last = self
+            .pending_registration(id)
+            .map(|reg| reg.sequence)
+            .or_else(|| self.state.node_registry.get(&id).map(|node| node.sequence))
+            .unwrap_or(0);
+        last.checked_add(1).ok_or_else(|| {
+            BlockchainError::StateError(format!("Registration sequence exhausted for node {id}"))
+        })
+    }
+
     pub fn add_transaction(&mut self, tx: Transaction) -> BlockchainResult<()> {
         self.state.validate_tx(&tx)?;
+        if let Transaction::RegisterNode(reg) = &tx {
+            if let Some(previous) = self.pending_registration(reg.node_id) {
+                reg.check_sequence(previous.sequence)?;
+                if previous.verifying_key != reg.verifying_key {
+                    return Err(BlockchainError::InvalidTransaction(format!(
+                        "Conflicting pending identity for node {}",
+                        reg.node_id
+                    )));
+                }
+            }
+        }
         self.pending_txs.push(tx);
         Ok(())
     }
 
-    /// Produce a new block from pending transactions.
-    ///
-    /// The block is signed by the provided signing key. The caller
-    /// should check that it's their turn via `is_my_turn()` first.
     pub fn produce_block(
         &mut self,
         signing_key: &HybridSigningKey,
         validator_id: NodeId,
     ) -> BlockchainResult<Block> {
-        let block_number = self.height();
-
-        // Check if this validator is allowed to produce this block
-        // (skip for block 1 if no validators are registered yet — bootstrap)
-        if self.consensus.validator_count() > 0
-            && !self.consensus.is_valid_proposer(block_number, validator_id)
-        {
-            let expected = self
-                .consensus
-                .validator_for_block(block_number)
-                .unwrap_or(0);
-            return Err(BlockchainError::WrongValidator {
-                expected,
-                actual: validator_id,
-            });
-        }
-
-        let prev_hash = self.tip_hash();
-        let timestamp = chrono::Utc::now().timestamp_millis();
-        let vk = signing_key.verifying_key();
-
-        // Take pending transactions
-        let txs = std::mem::take(&mut self.pending_txs);
-        let tx_count = txs.len();
-
-        // Create and sign the block
-        let mut block = Block::new(block_number, prev_hash, txs, timestamp, validator_id, &vk);
-        block.sign(signing_key)?;
-
-        // Apply transactions to state
-        for tx in &block.transactions {
-            self.state.apply_tx(tx, block_number)?;
-
-            // If it's a RegisterNode, add to consensus
-            if let Transaction::RegisterNode(reg) = tx {
-                self.consensus.add_validator(reg.node_id);
-            }
-        }
-
-        self.state.height = block_number + 1;
-        self.blocks.push(block.clone());
-
-        log::info!(
-            "Block #{} produced by validator {} ({} txs, hash: {})",
-            block_number,
+        let mut block = Block::new(
+            self.height(),
+            self.tip_hash(),
+            self.pending_txs.clone(),
+            chrono::Utc::now().timestamp_millis(),
             validator_id,
-            tx_count,
-            hex::encode(block.hash()),
+            &signing_key.verifying_key(),
         );
-
+        block.sign(signing_key)?;
+        self.receive_block(block.clone())?;
         Ok(block)
     }
 
-    /// Validate and append an externally-received block.
     pub fn receive_block(&mut self, block: Block) -> BlockchainResult<()> {
-        let expected_number = self.height();
-        if block.header.block_number != expected_number {
-            return Err(BlockchainError::InvalidBlock(format!(
-                "Expected block #{}, got #{}",
-                expected_number, block.header.block_number,
-            )));
+        self.append_verified(std::iter::once(block))
+    }
+
+    /// Extend only the chain we already trust. This PoA prototype has no fork-choice proof.
+    pub fn sync_chain(&mut self, blocks: Vec<Block>) -> BlockchainResult<()> {
+        if !blocks.starts_with(&self.blocks) {
+            return Err(BlockchainError::InvalidBlock(
+                "Sync conflicts with local history".into(),
+            ));
         }
+        self.append_verified(blocks.into_iter().skip(self.blocks.len()))
+    }
 
-        // Full validation
-        let prev_hash = self.tip_hash();
-        block.validate(&prev_hash)?;
-
-        // Check consensus (skip if bootstrapping)
-        if self.consensus.validator_count() > 0
-            && !self
-                .consensus
-                .is_valid_proposer(block.header.block_number, block.header.validator_id)
-        {
-            let expected = self
-                .consensus
-                .validator_for_block(block.header.block_number)
-                .unwrap_or(0);
-            return Err(BlockchainError::WrongValidator {
-                expected,
-                actual: block.header.validator_id,
-            });
+    fn append_verified(
+        &mut self,
+        blocks: impl ExactSizeIterator<Item = Block>,
+    ) -> BlockchainResult<()> {
+        if blocks.len() == 0 {
+            return Ok(());
         }
-
-        // Apply transactions to state
-        for tx in &block.transactions {
-            self.state.apply_tx(tx, block.header.block_number)?;
-
-            if let Transaction::RegisterNode(reg) = tx {
-                self.consensus.add_validator(reg.node_id);
+        // Stage only the live state. A bad last transaction must leave the tip,
+        // validator rotation and pending registrations exactly as we found them.
+        let mut state = self.state.clone();
+        let mut consensus = self.consensus.clone();
+        let mut prev_hash = self.tip_hash();
+        let mut accepted = Vec::with_capacity(blocks.len());
+        for block in blocks {
+            let number = self.height() + accepted.len() as u64;
+            let header = &block.header;
+            if header.block_number != number {
+                return Err(BlockchainError::InvalidBlock(format!(
+                    "Expected block #{number}, got #{}",
+                    header.block_number
+                )));
             }
+
+            // Only the parent state can authorize this block's signer.
+            let genesis = &self.blocks[0].header;
+            let expected = consensus
+                .validator_for_block(number)
+                .unwrap_or(genesis.validator_id);
+            if header.validator_id != expected {
+                return Err(BlockchainError::WrongValidator {
+                    expected,
+                    actual: header.validator_id,
+                });
+            }
+            let authorized = if consensus.validator_count() == 0 {
+                header.validator_vk == genesis.validator_vk
+            } else {
+                let key = state
+                    .get_verifying_key(expected)
+                    .ok_or(BlockchainError::UnknownNode(expected))?;
+                header.validator_vk == key.to_bytes()
+            };
+            if !authorized {
+                return Err(BlockchainError::InvalidBlock(format!(
+                    "Signing key mismatch for validator {expected}"
+                )));
+            }
+            block.validate(&prev_hash)?;
+            for tx in &block.transactions {
+                state.apply_tx(tx, number)?;
+                if let Transaction::RegisterNode(reg) = tx {
+                    consensus.add_validator(reg.node_id);
+                }
+            }
+            prev_hash = block.hash();
+            state.height = number + 1;
+            accepted.push(block);
         }
 
-        self.state.height = block.header.block_number + 1;
-        self.blocks.push(block);
-
+        // A peer may have committed our queued rotation, or a newer one.
+        if !self.pending_txs.is_empty() {
+            let included: HashSet<_> = accepted
+                .iter()
+                .flat_map(|b| &b.transactions)
+                .map(Transaction::tx_hash)
+                .collect();
+            self.pending_txs
+                .retain(|tx| !included.contains(&tx.tx_hash()) && state.validate_tx(tx).is_ok());
+        }
+        self.state = state;
+        self.consensus = consensus;
+        self.blocks.extend(accepted);
         Ok(())
     }
 
@@ -209,7 +228,7 @@ impl Blockchain {
     /// Check if it's a given validator's turn to produce the next block.
     pub fn is_my_turn(&self, node_id: NodeId) -> bool {
         if self.consensus.validator_count() == 0 {
-            return true; // bootstrapping
+            return node_id == self.blocks[0].header.validator_id;
         }
         self.consensus.is_valid_proposer(self.height(), node_id)
     }
@@ -246,6 +265,7 @@ mod tests {
         let vk = sk.verifying_key();
         let mut reg = RegisterNodeTx {
             node_id,
+            sequence: 1,
             crypto_type: NodeCryptoTypeTag::Classical,
             classical_pk: vec![0u8; 32],
             pqc_pk: None,

@@ -76,6 +76,13 @@ pub enum BlockchainError {
     #[error("Invalid transaction: {0}")]
     InvalidTransaction(String),
 
+    #[error("Stale registration for node {node_id}: sequence {received} must exceed {last}")]
+    StaleRegistration {
+        node_id: u64,
+        last: u64,
+        received: u64,
+    },
+
     #[error("Duplicate node registration: node {0}")]
     DuplicateNode(u64),
 
