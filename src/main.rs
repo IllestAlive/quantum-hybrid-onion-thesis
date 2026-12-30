@@ -1,4 +1,3 @@
-#![allow(unused)]
 //! Quantum Hybrid Onion — CLI Demo & Benchmarking Tool
 //!
 //! Run with: `cargo run -- --help`
@@ -6,9 +5,7 @@
 use std::time::Instant;
 
 use clap::Parser;
-use log::info;
 
-use quantum_hybrid_onion::crypto::hybrid::EncryptedLayer;
 use quantum_hybrid_onion::crypto::pqc;
 use quantum_hybrid_onion::network::node_process::NodeConfig;
 use quantum_hybrid_onion::onion::circuit::Circuit;

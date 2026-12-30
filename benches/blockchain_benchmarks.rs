@@ -91,7 +91,7 @@ fn bench_block_validation(c: &mut Criterion) {
             |b, _| {
                 b.iter(|| {
                     let blk = block.clone();
-                    black_box(blk.verify_signature().unwrap());
+                    black_box(blk.verify_signature()).unwrap();
                     black_box(blk.verify_merkle_root());
                 });
             },

@@ -9,12 +9,12 @@
 //! - Onion wrap / route latency per circuit size
 //! - Packet size overhead analysis
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion, BenchmarkId};
+use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion};
 
 use quantum_hybrid_onion::crypto::classical::{
     aes_decrypt, aes_encrypt, ephemeral_key_exchange, ClassicalKeyPair,
 };
-use quantum_hybrid_onion::crypto::hybrid::{encrypt_classical, encrypt_pqc, encrypt_hybrid};
+use quantum_hybrid_onion::crypto::hybrid::{encrypt_classical, encrypt_hybrid, encrypt_pqc};
 use quantum_hybrid_onion::crypto::hybrid_sig::{hybrid_verify, HybridSigningKey};
 use quantum_hybrid_onion::crypto::pqc::{PqcKeyPair, PqcLevel};
 use quantum_hybrid_onion::crypto::signatures::{
@@ -115,7 +115,7 @@ fn bench_pqc_ml_dsa_87(c: &mut Criterion) {
 
     group.bench_function("verify_256B", |b| {
         b.iter(|| {
-            black_box(sig.verify(&message, &signature, &pk).unwrap());
+            black_box(sig.verify(&message, &signature, &pk)).unwrap();
         })
     });
 
@@ -187,9 +187,7 @@ fn bench_hybrid_layer_encryption(c: &mut Criterion) {
     // Hybrid layer
     group.bench_function("hybrid_layer", |b| {
         b.iter(|| {
-            black_box(
-                encrypt_hybrid(&classical_pk, &pqc_pk, &payload).unwrap(),
-            );
+            black_box(encrypt_hybrid(&classical_pk, &pqc_pk, &payload).unwrap());
         })
     });
 
@@ -204,25 +202,18 @@ fn bench_onion_routing(c: &mut Criterion) {
         let nodes = generate_circuit_nodes(num_nodes, DEFAULT_PQC_INTERVAL).unwrap();
         let circuit = Circuit::build(&nodes).unwrap();
 
-        group.bench_with_input(
-            BenchmarkId::new("wrap", num_nodes),
-            &num_nodes,
-            |b, _| {
-                b.iter(|| {
-                    black_box(wrap_message(&payload, &circuit).unwrap());
-                })
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("wrap", num_nodes), &num_nodes, |b, _| {
+            b.iter(|| {
+                black_box(wrap_message(&payload, &circuit).unwrap());
+            })
+        });
 
         group.bench_with_input(
             BenchmarkId::new("full_route", num_nodes),
             &num_nodes,
             |b, _| {
                 b.iter(|| {
-                    black_box(
-                        route_message_through_circuit(&payload, &circuit, &nodes)
-                            .unwrap(),
-                    );
+                    black_box(route_message_through_circuit(&payload, &circuit, &nodes).unwrap());
                 })
             },
         );
@@ -245,18 +236,11 @@ fn bench_pqc_density_comparison(c: &mut Criterion) {
         let nodes = generate_circuit_nodes(num_nodes, interval).unwrap();
         let circuit = Circuit::build(&nodes).unwrap();
 
-        group.bench_with_input(
-            BenchmarkId::new("route_7nodes", &label),
-            &label,
-            |b, _| {
-                b.iter(|| {
-                    black_box(
-                        route_message_through_circuit(&payload, &circuit, &nodes)
-                            .unwrap(),
-                    );
-                })
-            },
-        );
+        group.bench_with_input(BenchmarkId::new("route_7nodes", &label), &label, |b, _| {
+            b.iter(|| {
+                black_box(route_message_through_circuit(&payload, &circuit, &nodes).unwrap());
+            })
+        });
     }
 
     // Exit-hardened profile (selective density, interval 3, exit forced PQC).
@@ -268,8 +252,7 @@ fn bench_pqc_density_comparison(c: &mut Criterion) {
         |b, _| {
             b.iter(|| {
                 black_box(
-                    route_message_through_circuit(&payload, &hardened_circuit, &hardened)
-                        .unwrap(),
+                    route_message_through_circuit(&payload, &hardened_circuit, &hardened).unwrap(),
                 );
             })
         },
@@ -284,8 +267,7 @@ fn bench_pqc_density_comparison(c: &mut Criterion) {
         |b, _| {
             b.iter(|| {
                 black_box(
-                    route_message_through_circuit(&payload, &defense_circuit, &defense)
-                        .unwrap(),
+                    route_message_through_circuit(&payload, &defense_circuit, &defense).unwrap(),
                 );
             })
         },
@@ -317,7 +299,7 @@ fn bench_pqc_signature(c: &mut Criterion) {
 
     group.bench_function("verify_256B", |b| {
         b.iter(|| {
-            black_box(pqc_verify(&message, &signature, &vk).unwrap());
+            black_box(pqc_verify(&message, &signature, &vk)).unwrap();
         })
     });
 
@@ -347,7 +329,7 @@ fn bench_ecdsa_signature(c: &mut Criterion) {
 
     group.bench_function("verify_256B", |b| {
         b.iter(|| {
-            black_box(ecdsa_verify(&message, &signature, &vk).unwrap());
+            black_box(ecdsa_verify(&message, &signature, &vk)).unwrap();
         })
     });
 
@@ -377,7 +359,7 @@ fn bench_hybrid_signature(c: &mut Criterion) {
 
     group.bench_function("verify_256B", |b| {
         b.iter(|| {
-            black_box(hybrid_verify(&message, &sig, &vk).unwrap());
+            black_box(hybrid_verify(&message, &sig, &vk)).unwrap();
         })
     });
 

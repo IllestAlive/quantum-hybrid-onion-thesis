@@ -19,7 +19,9 @@ use sha2::{Digest, Sha256};
 
 use crate::blockchain::merkle::MerkleTree;
 use crate::blockchain::transaction::Transaction;
-use crate::crypto::hybrid_sig::{hybrid_verify, HybridSignature, HybridSigningKey, HybridVerifyingKey};
+use crate::crypto::hybrid_sig::{
+    hybrid_verify, HybridSignature, HybridSigningKey, HybridVerifyingKey,
+};
 use crate::error::{BlockchainError, BlockchainResult};
 use crate::onion::node::NodeId;
 
@@ -99,9 +101,7 @@ impl Block {
     /// Sign the block with the validator's hybrid signing key.
     pub fn sign(&mut self, signing_key: &HybridSigningKey) -> BlockchainResult<()> {
         let hash = self.hash();
-        let sig = signing_key
-            .sign(&hash)
-            .map_err(BlockchainError::Crypto)?;
+        let sig = signing_key.sign(&hash).map_err(BlockchainError::Crypto)?;
         self.header.signature = sig.to_bytes();
 
         log::info!(
@@ -169,25 +169,18 @@ impl Block {
     ///
     /// The genesis block has prev_hash = [0; 32], no transactions,
     /// and is signed by the provided genesis validator key.
-    pub fn genesis(
-        signing_key: &HybridSigningKey,
-        validator_id: NodeId,
-    ) -> BlockchainResult<Self> {
+    pub fn genesis(signing_key: &HybridSigningKey, validator_id: NodeId) -> BlockchainResult<Self> {
         let vk = signing_key.verifying_key();
         let timestamp = chrono::Utc::now().timestamp_millis();
 
-        let mut block = Self::new(
-            0,
-            [0u8; 32],
-            vec![],
-            timestamp,
-            validator_id,
-            &vk,
-        );
+        let mut block = Self::new(0, [0u8; 32], vec![], timestamp, validator_id, &vk);
 
         block.sign(signing_key)?;
 
-        log::info!("Genesis block created (hash: {})", hex::encode(block.hash()));
+        log::info!(
+            "Genesis block created (hash: {})",
+            hex::encode(block.hash())
+        );
 
         Ok(block)
     }

@@ -10,19 +10,18 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::blockchain::transaction::{
-    AnchorCircuitTx, RegisterNodeTx, SendMessageTx, Transaction,
-};
+use crate::blockchain::transaction::{AnchorCircuitTx, RegisterNodeTx, SendMessageTx, Transaction};
 use crate::crypto::hybrid_sig::HybridVerifyingKey;
 use crate::error::{BlockchainError, BlockchainResult};
 use crate::onion::node::{NodeCryptoTypeTag, NodeId, NodePublicInfo};
 
 /// Dynamic threat level controlling PQC density in new circuits.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ThreatLevel {
     /// 25% PQC nodes (pqc_interval = 4)
     Low,
     /// 33% PQC nodes (pqc_interval = 3) — default
+    #[default]
     Medium,
     /// 50% PQC nodes (pqc_interval = 2)
     High,
@@ -49,12 +48,6 @@ impl ThreatLevel {
             ThreatLevel::High => "HIGH",
             ThreatLevel::Critical => "CRITICAL",
         }
-    }
-}
-
-impl Default for ThreatLevel {
-    fn default() -> Self {
-        ThreatLevel::Medium
     }
 }
 
@@ -165,9 +158,10 @@ impl ChainState {
                     }
                 }
                 // Verify creator's signature
-                let creator_node = self.node_registry.get(&anchor.creator_node_id).ok_or(
-                    BlockchainError::UnknownNode(anchor.creator_node_id),
-                )?;
+                let creator_node = self
+                    .node_registry
+                    .get(&anchor.creator_node_id)
+                    .ok_or(BlockchainError::UnknownNode(anchor.creator_node_id))?;
                 anchor.verify_signature(&creator_node.verifying_key)?;
                 Ok(())
             }
@@ -184,11 +178,7 @@ impl ChainState {
     }
 
     /// Validate and apply a single transaction, including during block replay.
-    pub fn apply_tx(
-        &mut self,
-        tx: &Transaction,
-        current_block: u64,
-    ) -> BlockchainResult<()> {
+    pub fn apply_tx(&mut self, tx: &Transaction, current_block: u64) -> BlockchainResult<()> {
         // A peer's block may be the first time we see this transaction.
         self.validate_tx(tx)?;
         match tx {
@@ -201,9 +191,7 @@ impl ChainState {
                     crypto_type: reg.crypto_type,
                     classical_pk_bytes: reg.classical_pk.clone(),
                     pqc_pk_bytes: reg.pqc_pk.clone(),
-                    verifying_key_hash: Some(
-                        sha2::Sha256::digest(&reg.verifying_key).to_vec(),
-                    ),
+                    verifying_key_hash: Some(sha2::Sha256::digest(&reg.verifying_key).to_vec()),
                 };
 
                 self.node_registry.insert(
@@ -258,9 +246,7 @@ impl ChainState {
 
     /// Get a node's verifying key by ID.
     pub fn get_verifying_key(&self, node_id: NodeId) -> Option<&HybridVerifyingKey> {
-        self.node_registry
-            .get(&node_id)
-            .map(|n| &n.verifying_key)
+        self.node_registry.get(&node_id).map(|n| &n.verifying_key)
     }
 
     /// Get registered node info in serializable form.
@@ -302,10 +288,7 @@ mod tests {
     use crate::blockchain::transaction::RegisterNodeTx;
     use crate::crypto::hybrid_sig::HybridSigningKey;
 
-    fn make_register_tx(
-        sk: &HybridSigningKey,
-        node_id: NodeId,
-    ) -> Transaction {
+    fn make_register_tx(sk: &HybridSigningKey, node_id: NodeId) -> Transaction {
         make_register_tx_with_classical_pk(sk, node_id, vec![0u8; 32], 1)
     }
 

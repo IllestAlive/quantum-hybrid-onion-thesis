@@ -12,7 +12,11 @@ fn test_thesis_reference_circuit() {
     let circuit = Circuit::build(&nodes).unwrap();
 
     // Verify the expected node assignment
-    assert_eq!(circuit.pqc_node_count(), 2, "Should have 2 PQC nodes (positions 2, 5)");
+    assert_eq!(
+        circuit.pqc_node_count(),
+        2,
+        "Should have 2 PQC nodes (positions 2, 5)"
+    );
     assert!(
         (circuit.quantum_resistance_ratio() - 2.0 / 7.0).abs() < 0.01,
         "QR ratio should be ~28.6%"
@@ -21,14 +25,14 @@ fn test_thesis_reference_circuit() {
     let messages = vec![
         b"Simple test".to_vec(),
         b"Quantum-resilient blockchain messaging through hybrid onion layers!".to_vec(),
-        vec![0xFF; 1024],     // Binary payload
-        vec![0x00; 1],        // Minimal payload
-        vec![0xAB; 4096],     // Larger payload
+        vec![0xFF; 1024], // Binary payload
+        vec![0x00; 1],    // Minimal payload
+        vec![0xAB; 4096], // Larger payload
     ];
 
     for msg in &messages {
-        let recovered = route_message_through_circuit(msg, &circuit, &nodes)
-            .expect("Routing should succeed");
+        let recovered =
+            route_message_through_circuit(msg, &circuit, &nodes).expect("Routing should succeed");
         assert_eq!(&recovered, msg, "Message must survive the roundtrip");
     }
 }
@@ -45,7 +49,12 @@ fn test_variable_circuit_sizes() {
         let recovered = route_message_through_circuit(payload, &circuit, &nodes)
             .unwrap_or_else(|e| panic!("Failed for {}-node circuit: {}", size, e));
 
-        assert_eq!(recovered.as_slice(), payload, "Failed for {}-node circuit", size);
+        assert_eq!(
+            recovered.as_slice(),
+            payload,
+            "Failed for {}-node circuit",
+            size
+        );
     }
 }
 
@@ -60,9 +69,7 @@ fn test_pqc_density_configurations() {
         let circuit = Circuit::build(&nodes).unwrap();
 
         let recovered = route_message_through_circuit(payload, &circuit, &nodes)
-            .unwrap_or_else(|e| {
-                panic!("Failed for interval={}: {}", interval, e)
-            });
+            .unwrap_or_else(|e| panic!("Failed for interval={}: {}", interval, e));
 
         assert_eq!(recovered.as_slice(), payload);
     }

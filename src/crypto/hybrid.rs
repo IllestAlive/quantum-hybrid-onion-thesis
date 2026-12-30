@@ -21,8 +21,8 @@
 //! - bit 1: PQC key encapsulation present
 
 use crate::crypto::classical::{
-    aes_decrypt, aes_encrypt, derive_aes_key_from_bytes, ephemeral_key_exchange,
-    ClassicalKeyPair, ClassicalPublicKey,
+    aes_decrypt, aes_encrypt, derive_aes_key_from_bytes, ephemeral_key_exchange, ClassicalKeyPair,
+    ClassicalPublicKey,
 };
 use crate::crypto::pqc::{PqcKeyPair, PqcPublicKey};
 use crate::crypto::AES_KEY_SIZE;
@@ -128,8 +128,7 @@ impl EncryptedLayer {
                     "Missing PQC ciphertext length".into(),
                 ));
             }
-            let ct_len =
-                u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
+            let ct_len = u16::from_be_bytes([data[pos], data[pos + 1]]) as usize;
             pos += 2;
             if data.len() < pos + ct_len {
                 return Err(CryptoError::InvalidKeyMaterial(
@@ -148,12 +147,8 @@ impl EncryptedLayer {
                 "Missing payload length".into(),
             ));
         }
-        let plen = u32::from_be_bytes([
-            data[pos],
-            data[pos + 1],
-            data[pos + 2],
-            data[pos + 3],
-        ]) as usize;
+        let plen =
+            u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         pos += 4;
 
         if data.len() < pos + plen {
@@ -285,10 +280,7 @@ pub fn decrypt_classical(
 }
 
 /// Decrypt a layer at a **PQC** node.
-pub fn decrypt_pqc(
-    node_keypair: &PqcKeyPair,
-    layer: &EncryptedLayer,
-) -> CryptoResult<Vec<u8>> {
+pub fn decrypt_pqc(node_keypair: &PqcKeyPair, layer: &EncryptedLayer) -> CryptoResult<Vec<u8>> {
     let ciphertext = layer.pqc_ciphertext.as_ref().ok_or_else(|| {
         CryptoError::DecryptionFailed("Missing PQC ciphertext in PQC layer".into())
     })?;
@@ -488,16 +480,10 @@ mod tests {
         let pqc_kp = PqcKeyPair::generate().unwrap();
         let payload = vec![0u8; 256]; // 256 byte payload
 
-        let classical_layer =
-            encrypt_classical(&classical_kp.public_key(), &payload).unwrap();
-        let pqc_layer =
-            encrypt_pqc(&pqc_kp.public_key(), &payload).unwrap();
-        let hybrid_layer = encrypt_hybrid(
-            &classical_kp.public_key(),
-            &pqc_kp.public_key(),
-            &payload,
-        )
-        .unwrap();
+        let classical_layer = encrypt_classical(&classical_kp.public_key(), &payload).unwrap();
+        let pqc_layer = encrypt_pqc(&pqc_kp.public_key(), &payload).unwrap();
+        let hybrid_layer =
+            encrypt_hybrid(&classical_kp.public_key(), &pqc_kp.public_key(), &payload).unwrap();
 
         println!("=== Wire Size Comparison (256B payload) ===");
         println!("  Classical: {} bytes", classical_layer.wire_size());
@@ -522,12 +508,7 @@ mod tests {
         let pq = encrypt_pqc(&pqc_kp.public_key(), payload).unwrap();
         assert_eq!(detect_layer_type(&pq), NodeCryptoType::Pqc);
 
-        let hy = encrypt_hybrid(
-            &classical_kp.public_key(),
-            &pqc_kp.public_key(),
-            payload,
-        )
-        .unwrap();
+        let hy = encrypt_hybrid(&classical_kp.public_key(), &pqc_kp.public_key(), payload).unwrap();
         assert_eq!(detect_layer_type(&hy), NodeCryptoType::Hybrid);
     }
 }

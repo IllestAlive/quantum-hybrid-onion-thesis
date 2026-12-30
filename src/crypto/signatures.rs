@@ -78,9 +78,10 @@ impl PqcSigningKey {
 
     /// Sign a message with ML-DSA-65.
     pub fn sign(&self, message: &[u8]) -> CryptoResult<Vec<u8>> {
-        let signature = self.sig.sign(message, &self.secret_key).map_err(|e| {
-            CryptoError::PqcSignFailed(format!("ML-DSA-65 sign failed: {e}"))
-        })?;
+        let signature = self
+            .sig
+            .sign(message, &self.secret_key)
+            .map_err(|e| CryptoError::PqcSignFailed(format!("ML-DSA-65 sign failed: {e}")))?;
 
         Ok(signature.into_vec())
     }
@@ -109,21 +110,21 @@ pub fn pqc_verify(
 ) -> CryptoResult<()> {
     oqs::init();
 
-    let sig = Sig::new(SIG_ALGORITHM).map_err(|e| {
-        CryptoError::PqcVerifyFailed(format!("Failed to init ML-DSA-65: {e}"))
-    })?;
+    let sig = Sig::new(SIG_ALGORITHM)
+        .map_err(|e| CryptoError::PqcVerifyFailed(format!("Failed to init ML-DSA-65: {e}")))?;
 
-    let pk_ref = sig.public_key_from_bytes(&public_key.bytes).ok_or_else(|| {
-        CryptoError::InvalidKeyMaterial("Invalid ML-DSA-65 public key bytes".into())
-    })?;
+    let pk_ref = sig
+        .public_key_from_bytes(&public_key.bytes)
+        .ok_or_else(|| {
+            CryptoError::InvalidKeyMaterial("Invalid ML-DSA-65 public key bytes".into())
+        })?;
 
-    let sig_ref = sig.signature_from_bytes(signature).ok_or_else(|| {
-        CryptoError::PqcVerifyFailed("Invalid ML-DSA-65 signature bytes".into())
-    })?;
+    let sig_ref = sig
+        .signature_from_bytes(signature)
+        .ok_or_else(|| CryptoError::PqcVerifyFailed("Invalid ML-DSA-65 signature bytes".into()))?;
 
-    sig.verify(message, sig_ref, pk_ref).map_err(|e| {
-        CryptoError::PqcVerifyFailed(format!("ML-DSA-65 verification failed: {e}"))
-    })
+    sig.verify(message, sig_ref, pk_ref)
+        .map_err(|e| CryptoError::PqcVerifyFailed(format!("ML-DSA-65 verification failed: {e}")))
 }
 
 /// Print ML-DSA-65 parameter information.
@@ -158,9 +159,7 @@ impl EcdsaSigningKey {
     pub fn generate() -> Self {
         let signing_key = SigningKey::random(&mut OsRng);
 
-        log::info!(
-            "Generated ECDSA secp256k1 key pair (pk: 33 bytes compressed, sk: 32 bytes)"
-        );
+        log::info!("Generated ECDSA secp256k1 key pair (pk: 33 bytes compressed, sk: 32 bytes)");
 
         Self { signing_key }
     }
@@ -188,17 +187,15 @@ pub fn ecdsa_verify(
     signature: &[u8],
     public_key: &EcdsaVerifyingKey,
 ) -> CryptoResult<()> {
-    let vk = VerifyingKey::from_sec1_bytes(&public_key.bytes).map_err(|e| {
-        CryptoError::InvalidKeyMaterial(format!("Invalid ECDSA public key: {e}"))
-    })?;
+    let vk = VerifyingKey::from_sec1_bytes(&public_key.bytes)
+        .map_err(|e| CryptoError::InvalidKeyMaterial(format!("Invalid ECDSA public key: {e}")))?;
 
     let sig = K256Signature::from_slice(signature).map_err(|e| {
         CryptoError::EcdsaVerifyFailed(format!("Invalid ECDSA signature bytes: {e}"))
     })?;
 
-    vk.verify(message, &sig).map_err(|e| {
-        CryptoError::EcdsaVerifyFailed(format!("ECDSA verification failed: {e}"))
-    })
+    vk.verify(message, &sig)
+        .map_err(|e| CryptoError::EcdsaVerifyFailed(format!("ECDSA verification failed: {e}")))
 }
 
 /// Print ECDSA secp256k1 parameter information.
@@ -230,7 +227,11 @@ mod tests {
         // swap, not a redesign.
         oqs::init();
         let sig = Sig::new(Algorithm::MlDsa87).expect("ML-DSA-87 should be available");
-        assert_eq!(sig.claimed_nist_level(), 5, "ML-DSA-87 targets NIST Level 5");
+        assert_eq!(
+            sig.claimed_nist_level(),
+            5,
+            "ML-DSA-87 targets NIST Level 5"
+        );
 
         let (pk, sk) = sig.keypair().expect("ML-DSA-87 keypair");
         let message = b"defense-grade NIST Level 5 signature";
@@ -284,7 +285,11 @@ mod tests {
     fn test_ecdsa_keygen() {
         let kp = EcdsaSigningKey::generate();
         let vk = kp.verifying_key();
-        assert_eq!(vk.bytes.len(), 33, "Compressed secp256k1 pk should be 33 bytes");
+        assert_eq!(
+            vk.bytes.len(),
+            33,
+            "Compressed secp256k1 pk should be 33 bytes"
+        );
     }
 
     #[test]

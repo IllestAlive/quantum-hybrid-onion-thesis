@@ -1,4 +1,3 @@
-#![allow(unused)]
 //! Node types and role assignment for the hybrid onion protocol.
 //!
 //! Nodes in the circuit are either **classical** or **PQC**, determined
@@ -12,8 +11,7 @@ use crate::crypto::classical::{ClassicalKeyPair, ClassicalPublicKey};
 use crate::crypto::hybrid::NodeCryptoType;
 use crate::crypto::hybrid_sig::{HybridSigningKey, HybridVerifyingKey};
 use crate::crypto::pqc::{PqcKeyPair, PqcPublicKey};
-use crate::error::{CryptoError, CryptoResult};
-use crate::DEFAULT_PQC_INTERVAL;
+use crate::error::CryptoResult;
 
 /// Unique identifier for a node in the network.
 pub type NodeId = u64;
@@ -158,15 +156,12 @@ impl OnionNode {
 ///
 /// This implements the "selective PQC placement" strategy from the thesis:
 /// balancing quantum resilience against computational overhead.
-pub fn assign_node_role(
-    circuit_position: usize,
-    pqc_interval: usize,
-) -> NodeCryptoType {
+pub fn assign_node_role(circuit_position: usize, pqc_interval: usize) -> NodeCryptoType {
     if pqc_interval == 0 {
         return NodeCryptoType::Classical;
     }
 
-    if (circuit_position + 1) % pqc_interval == 0 {
+    if (circuit_position + 1).is_multiple_of(pqc_interval) {
         NodeCryptoType::Pqc
     } else {
         NodeCryptoType::Classical
@@ -176,10 +171,7 @@ pub fn assign_node_role(
 /// Generate a set of nodes for a circuit with automatic role assignment.
 ///
 /// This is the primary factory for building test circuits.
-pub fn generate_circuit_nodes(
-    count: usize,
-    pqc_interval: usize,
-) -> CryptoResult<Vec<OnionNode>> {
+pub fn generate_circuit_nodes(count: usize, pqc_interval: usize) -> CryptoResult<Vec<OnionNode>> {
     let mut nodes = Vec::with_capacity(count);
 
     for i in 0..count {
@@ -190,11 +182,7 @@ pub fn generate_circuit_nodes(
             NodeCryptoType::Hybrid => OnionNode::new_hybrid(i as NodeId)?,
         };
 
-        log::debug!(
-            "Node {} assigned role: {:?}",
-            i,
-            role
-        );
+        log::debug!("Node {} assigned role: {:?}", i, role);
 
         nodes.push(node);
     }
@@ -269,6 +257,7 @@ pub fn generate_circuit_nodes_exit_hardened(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DEFAULT_PQC_INTERVAL;
 
     #[test]
     fn test_node_role_assignment_default() {

@@ -20,8 +20,8 @@
 
 use crate::crypto::classical::ClassicalPublicKey;
 use crate::crypto::hybrid::{
-    decrypt_classical, decrypt_hybrid, decrypt_pqc, encrypt_classical,
-    encrypt_hybrid, encrypt_pqc, EncryptedLayer,
+    decrypt_classical, decrypt_hybrid, decrypt_pqc, encrypt_classical, encrypt_hybrid, encrypt_pqc,
+    EncryptedLayer,
 };
 use crate::crypto::pqc::PqcPublicKey;
 use crate::error::{OnionError, OnionResult};
@@ -52,10 +52,7 @@ pub enum UnwrapResult {
 /// Encrypts from the **exit node inward** to the **entry node**,
 /// so that the entry node peels the first layer and each subsequent
 /// node peels the next.
-pub fn wrap_message(
-    plaintext: &[u8],
-    circuit: &Circuit,
-) -> OnionResult<OnionMessage> {
+pub fn wrap_message(plaintext: &[u8], circuit: &Circuit) -> OnionResult<OnionMessage> {
     if plaintext.len() > MAX_PAYLOAD_SIZE {
         return Err(OnionError::MessageTooLarge {
             size: plaintext.len(),
@@ -72,9 +69,7 @@ pub fn wrap_message(
 
     // Encrypt from exit (last) to entry (first)
     for (i, node_info) in circuit.path.iter().enumerate().rev() {
-        let layer = encrypt_for_node(node_info, &current_data).map_err(|e| {
-            OnionError::Crypto(e)
-        })?;
+        let layer = encrypt_for_node(node_info, &current_data)?;
 
         current_data = layer.to_bytes();
 
@@ -110,18 +105,14 @@ pub fn unwrap_layer(
     onion_data: &[u8],
     is_exit_node: bool,
 ) -> OnionResult<UnwrapResult> {
-    let layer = EncryptedLayer::from_bytes(onion_data).map_err(|e| {
-        OnionError::UnwrapFailed {
-            node_index: node.id as usize,
-            reason: format!("Failed to parse layer: {e}"),
-        }
+    let layer = EncryptedLayer::from_bytes(onion_data).map_err(|e| OnionError::UnwrapFailed {
+        node_index: node.id as usize,
+        reason: format!("Failed to parse layer: {e}"),
     })?;
 
-    let inner_data = decrypt_at_node(node, &layer).map_err(|e| {
-        OnionError::UnwrapFailed {
-            node_index: node.id as usize,
-            reason: format!("Decryption failed: {e}"),
-        }
+    let inner_data = decrypt_at_node(node, &layer).map_err(|e| OnionError::UnwrapFailed {
+        node_index: node.id as usize,
+        reason: format!("Decryption failed: {e}"),
     })?;
 
     if is_exit_node {
@@ -191,9 +182,7 @@ fn encrypt_for_node(
             .as_slice()
             .try_into()
             .map_err(|_| {
-                crate::error::CryptoError::InvalidKeyMaterial(
-                    "Invalid classical pk length".into(),
-                )
+                crate::error::CryptoError::InvalidKeyMaterial("Invalid classical pk length".into())
             })?,
     };
 
@@ -241,9 +230,7 @@ fn decrypt_at_node(
         }
         crate::crypto::hybrid::NodeCryptoType::Pqc => {
             let pqc_kp = node.pqc_keypair.as_ref().ok_or_else(|| {
-                crate::error::CryptoError::InvalidKeyMaterial(
-                    "PQC node missing PQC keypair".into(),
-                )
+                crate::error::CryptoError::InvalidKeyMaterial("PQC node missing PQC keypair".into())
             })?;
             decrypt_pqc(pqc_kp, layer)
         }
@@ -270,8 +257,7 @@ mod tests {
         let circuit = Circuit::build(&nodes).unwrap();
 
         let plaintext = b"Hello through 3-node onion circuit!";
-        let recovered =
-            route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
+        let recovered = route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
 
         assert_eq!(recovered, plaintext);
     }
@@ -282,8 +268,7 @@ mod tests {
         let circuit = Circuit::build(&nodes).unwrap();
 
         let plaintext = b"Quantum-resilient message through 7-node hybrid onion circuit!";
-        let recovered =
-            route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
+        let recovered = route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
 
         assert_eq!(recovered, plaintext);
     }
@@ -295,8 +280,7 @@ mod tests {
         let circuit = Circuit::build(&nodes).unwrap();
 
         let plaintext = b"All-classical circuit test";
-        let recovered =
-            route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
+        let recovered = route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
 
         assert_eq!(recovered, plaintext);
     }
@@ -310,8 +294,7 @@ mod tests {
         assert_eq!(circuit.pqc_node_count(), 3);
 
         let plaintext = b"High PQC density test";
-        let recovered =
-            route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
+        let recovered = route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
 
         assert_eq!(recovered, plaintext);
     }
@@ -342,8 +325,7 @@ mod tests {
         let circuit = Circuit::build(&nodes).unwrap();
 
         let plaintext = b"";
-        let recovered =
-            route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
+        let recovered = route_message_through_circuit(plaintext, &circuit, &nodes).unwrap();
 
         assert_eq!(recovered, plaintext);
     }

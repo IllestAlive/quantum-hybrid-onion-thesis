@@ -221,8 +221,8 @@ mod tests {
         let node_kp = ClassicalKeyPair::generate();
         let node_pk = node_kp.public_key();
 
-        let exchange = ephemeral_key_exchange(&node_pk)
-            .expect("Ephemeral key exchange should succeed");
+        let exchange =
+            ephemeral_key_exchange(&node_pk).expect("Ephemeral key exchange should succeed");
 
         // Node side: DH with ephemeral public key
         let sender_pk = ClassicalPublicKey {
@@ -277,7 +277,10 @@ mod tests {
         }
 
         let result = aes_decrypt(&key, &encrypted);
-        assert!(result.is_err(), "Tampered ciphertext must fail authentication");
+        assert!(
+            result.is_err(),
+            "Tampered ciphertext must fail authentication"
+        );
     }
 
     #[test]
@@ -298,6 +301,9 @@ mod tests {
         let key1 = derive_aes_key_from_bytes(secret, b"info-a").unwrap();
         let key2 = derive_aes_key_from_bytes(secret, b"info-b").unwrap();
 
-        assert_ne!(key1, key2, "Different info strings must produce different keys");
+        assert_ne!(
+            key1, key2,
+            "Different info strings must produce different keys"
+        );
     }
 }

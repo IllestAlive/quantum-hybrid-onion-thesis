@@ -1,4 +1,3 @@
-#![allow(unused)]
 //! Cryptographic Agility Integration Test
 //!
 //! This test validates the dynamic key rotation feature (the student's novel

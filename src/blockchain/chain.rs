@@ -214,10 +214,7 @@ impl Blockchain {
 
     /// Get the hash of the latest block (chain tip).
     pub fn tip_hash(&self) -> BlockHash {
-        self.blocks
-            .last()
-            .map(|b| b.hash())
-            .unwrap_or([0u8; 32])
+        self.blocks.last().map(|b| b.hash()).unwrap_or([0u8; 32])
     }
 
     /// Get the current chain height (number of blocks).
@@ -234,11 +231,7 @@ impl Blockchain {
     }
 
     /// Get a Merkle proof for a transaction in a specific block.
-    pub fn merkle_proof(
-        &self,
-        block_number: u64,
-        tx_index: usize,
-    ) -> Option<MerkleProof> {
+    pub fn merkle_proof(&self, block_number: u64, tx_index: usize) -> Option<MerkleProof> {
         let block = self.blocks.get(block_number as usize)?;
         let tx_hashes: Vec<[u8; 32]> = block.transactions.iter().map(|tx| tx.tx_hash()).collect();
         let tree = MerkleTree::from_tx_hashes(&tx_hashes);
@@ -254,14 +247,11 @@ impl Blockchain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::blockchain::transaction::{RegisterNodeTx, SendMessageTx, AnchorCircuitTx};
+    use crate::blockchain::transaction::{AnchorCircuitTx, RegisterNodeTx, SendMessageTx};
     use crate::onion::node::NodeCryptoTypeTag;
     use sha2::{Digest, Sha256};
 
-    fn make_register_tx(
-        sk: &HybridSigningKey,
-        node_id: NodeId,
-    ) -> Transaction {
+    fn make_register_tx(sk: &HybridSigningKey, node_id: NodeId) -> Transaction {
         let vk = sk.verifying_key();
         let mut reg = RegisterNodeTx {
             node_id,
@@ -345,7 +335,8 @@ mod tests {
         for i in 1..chain.blocks.len() {
             let prev_hash = chain.blocks[i - 1].hash();
             assert_eq!(
-                chain.blocks[i].header.prev_hash, prev_hash,
+                chain.blocks[i].header.prev_hash,
+                prev_hash,
                 "Block {} prev_hash should match block {} hash",
                 i,
                 i - 1,

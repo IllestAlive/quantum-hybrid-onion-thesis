@@ -101,13 +101,12 @@ pub fn security_bits(scheme: Scheme, adversary: Adversary) -> SecurityLevel {
             classical_bits: 128,
             quantum_bits: 128,
         },
-        (
-            Scheme::EcdsaSecp256k1,
-            Adversary::QuantumBQP | Adversary::HarvestNowDecryptLater,
-        ) => SecurityLevel {
-            classical_bits: 128,
-            quantum_bits: 0, // Shor's algorithm breaks ECDLP
-        },
+        (Scheme::EcdsaSecp256k1, Adversary::QuantumBQP | Adversary::HarvestNowDecryptLater) => {
+            SecurityLevel {
+                classical_bits: 128,
+                quantum_bits: 0, // Shor's algorithm breaks ECDLP
+            }
+        }
 
         // ── ML-DSA-65 (NIST Level 3: 192-bit) ─────────────────────────────
         (Scheme::MlDsa65, _) => SecurityLevel {
@@ -147,13 +146,12 @@ pub fn security_bits(scheme: Scheme, adversary: Adversary) -> SecurityLevel {
             classical_bits: 128,
             quantum_bits: 128,
         },
-        (
-            Scheme::HybridSignature,
-            Adversary::QuantumBQP | Adversary::HarvestNowDecryptLater,
-        ) => SecurityLevel {
-            classical_bits: 128,
-            quantum_bits: 192, // ML-DSA-65 protects even if ECDSA falls
-        },
+        (Scheme::HybridSignature, Adversary::QuantumBQP | Adversary::HarvestNowDecryptLater) => {
+            SecurityLevel {
+                classical_bits: 128,
+                quantum_bits: 192, // ML-DSA-65 protects even if ECDSA falls
+            }
+        }
     }
 }
 
@@ -209,11 +207,7 @@ pub fn security_bits(scheme: Scheme, adversary: Adversary) -> SecurityLevel {
 ///
 /// # Returns
 /// Probability of full circuit compromise (0.0 to 1.0)
-pub fn circuit_break_probability(
-    pqc_ratio: f64,
-    circuit_size: usize,
-    p_pqc_break: f64,
-) -> f64 {
+pub fn circuit_break_probability(pqc_ratio: f64, circuit_size: usize, p_pqc_break: f64) -> f64 {
     if pqc_ratio <= 0.0 {
         // All classical — quantum adversary breaks everything
         return 1.0;
@@ -258,7 +252,7 @@ pub fn min_pqc_ratio_for_security(
 pub fn hndl_risk_window_years(scheme: Scheme) -> Option<u32> {
     match scheme {
         // Classical schemes: vulnerable whenever CRQCs arrive
-        Scheme::X25519 | Scheme::EcdsaSecp256k1 => Some(5),  // ~2030 estimate
+        Scheme::X25519 | Scheme::EcdsaSecp256k1 => Some(5), // ~2030 estimate
         // PQC schemes: not vulnerable to HNDL
         Scheme::MlKem768 | Scheme::MlDsa65 => None,
         // Symmetric: Grover halves key space, but AES-256 → 128-bit quantum
@@ -285,7 +279,10 @@ mod tests {
     #[test]
     fn test_x25519_quantum_broken() {
         let sl = security_bits(Scheme::X25519, Adversary::QuantumBQP);
-        assert_eq!(sl.quantum_bits, 0, "Shor breaks ECDLP → 0-bit quantum security");
+        assert_eq!(
+            sl.quantum_bits, 0,
+            "Shor breaks ECDLP → 0-bit quantum security"
+        );
     }
 
     #[test]
@@ -332,14 +329,20 @@ mod tests {
     #[test]
     fn test_all_classical_circuit_fully_broken() {
         let p = circuit_break_probability(0.0, 7, 1e-58);
-        assert_eq!(p, 1.0, "All-classical circuit is fully broken by quantum adversary");
+        assert_eq!(
+            p, 1.0,
+            "All-classical circuit is fully broken by quantum adversary"
+        );
     }
 
     #[test]
     fn test_single_pqc_node_makes_circuit_secure() {
         // Even 1/7 PQC nodes (≈14%) with negligible break probability
         let p = circuit_break_probability(1.0 / 7.0, 7, 1e-58);
-        assert!(p < 1e-50, "Single PQC node should make break probability negligible");
+        assert!(
+            p < 1e-50,
+            "Single PQC node should make break probability negligible"
+        );
     }
 
     #[test]
@@ -377,7 +380,10 @@ mod tests {
     fn test_min_ratio_for_negligible_security() {
         let ratio = min_pqc_ratio_for_security(7, 1e-40, 2.0_f64.powi(-192));
         assert!(ratio > 0.0, "Must require at least some PQC nodes");
-        assert!(ratio < 1.0, "Full PQC should not be required for negligible break prob");
+        assert!(
+            ratio < 1.0,
+            "Full PQC should not be required for negligible break prob"
+        );
     }
 
     // ── HNDL risk window tests ─────────────────────────────────────────

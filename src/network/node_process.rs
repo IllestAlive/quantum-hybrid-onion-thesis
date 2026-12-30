@@ -543,7 +543,7 @@ async fn handle_message(
 
             // Peel one encryption layer using our onion keys.
             let on_read = onion_node.read().await;
-            let peeled = match unwrap_layer(&*on_read, &data, false) {
+            let peeled = match unwrap_layer(&on_read, &data, false) {
                 Ok(UnwrapResult::Relay { next_layer_data }) => next_layer_data,
                 Ok(UnwrapResult::Exit { plaintext }) => plaintext,
                 Err(e) => {

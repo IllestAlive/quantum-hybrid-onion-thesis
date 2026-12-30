@@ -82,7 +82,8 @@ impl HybridSignature {
     /// Format: `[pqc_sig_len: 2B big-endian] [pqc_sig] [ecdsa_sig]`
     pub fn to_bytes(&self) -> Vec<u8> {
         let pqc_len = self.pqc_signature.len() as u16;
-        let mut bytes = Vec::with_capacity(2 + self.pqc_signature.len() + self.ecdsa_signature.len());
+        let mut bytes =
+            Vec::with_capacity(2 + self.pqc_signature.len() + self.ecdsa_signature.len());
         bytes.extend_from_slice(&pqc_len.to_be_bytes());
         bytes.extend_from_slice(&self.pqc_signature);
         bytes.extend_from_slice(&self.ecdsa_signature);
@@ -265,8 +266,7 @@ mod tests {
         let sig = kp.sign(message).unwrap();
         let vk = kp.verifying_key();
 
-        hybrid_verify_pqc_only(message, &sig, &vk)
-            .expect("PQC-only verification should succeed");
+        hybrid_verify_pqc_only(message, &sig, &vk).expect("PQC-only verification should succeed");
         hybrid_verify_ecdsa_only(message, &sig, &vk)
             .expect("ECDSA-only verification should succeed");
     }
@@ -279,16 +279,15 @@ mod tests {
         let sig = kp.sign(message).unwrap();
         let bytes = sig.to_bytes();
 
-        let deserialized = HybridSignature::from_bytes(&bytes)
-            .expect("Deserialization should succeed");
+        let deserialized =
+            HybridSignature::from_bytes(&bytes).expect("Deserialization should succeed");
 
         assert_eq!(sig.pqc_signature, deserialized.pqc_signature);
         assert_eq!(sig.ecdsa_signature, deserialized.ecdsa_signature);
 
         // Verify the deserialized signature
         let vk = kp.verifying_key();
-        hybrid_verify(message, &deserialized, &vk)
-            .expect("Deserialized signature should verify");
+        hybrid_verify(message, &deserialized, &vk).expect("Deserialized signature should verify");
     }
 
     #[test]
@@ -297,8 +296,8 @@ mod tests {
         let vk = kp.verifying_key();
         let bytes = vk.to_bytes();
 
-        let deserialized = HybridVerifyingKey::from_bytes(&bytes)
-            .expect("VK deserialization should succeed");
+        let deserialized =
+            HybridVerifyingKey::from_bytes(&bytes).expect("VK deserialization should succeed");
 
         assert_eq!(vk.pqc_vk.bytes, deserialized.pqc_vk.bytes);
         assert_eq!(vk.ecdsa_vk.bytes, deserialized.ecdsa_vk.bytes);
@@ -306,8 +305,7 @@ mod tests {
         // Verify with deserialized key
         let message = b"VK serialization test";
         let sig = kp.sign(message).unwrap();
-        hybrid_verify(message, &sig, &deserialized)
-            .expect("Deserialized VK should verify");
+        hybrid_verify(message, &sig, &deserialized).expect("Deserialized VK should verify");
     }
 
     #[test]
@@ -321,13 +319,15 @@ mod tests {
         println!("=== Hybrid Signature Sizes ===");
         println!("  PQC signature:   {} bytes", sig.pqc_signature.len());
         println!("  ECDSA signature: {} bytes", sig.ecdsa_signature.len());
-        println!("  Hybrid total:    {} bytes (serialized: {})",
+        println!(
+            "  Hybrid total:    {} bytes (serialized: {})",
             sig.pqc_signature.len() + sig.ecdsa_signature.len(),
             sig.serialized_size(),
         );
         println!("  PQC public key:    {} bytes", vk.pqc_vk.bytes.len());
         println!("  ECDSA public key:  {} bytes", vk.ecdsa_vk.bytes.len());
-        println!("  Hybrid VK total:   {} bytes (serialized: {})",
+        println!(
+            "  Hybrid VK total:   {} bytes (serialized: {})",
             vk.pqc_vk.bytes.len() + vk.ecdsa_vk.bytes.len(),
             vk.serialized_size(),
         );

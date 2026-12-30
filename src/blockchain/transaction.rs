@@ -139,7 +139,7 @@ impl RegisterNodeTx {
             "sequence": self.sequence,
             "crypto_type": self.crypto_type,
             "classical_pk": hex::encode(&self.classical_pk),
-            "pqc_pk": self.pqc_pk.as_ref().map(|pk| hex::encode(pk)),
+            "pqc_pk": self.pqc_pk.as_ref().map(hex::encode),
             "verifying_key": hex::encode(&self.verifying_key),
             "listen_addr": self.listen_addr,
             "timestamp": self.timestamp,
@@ -149,15 +149,17 @@ impl RegisterNodeTx {
 
     /// Verify the hybrid signature on this transaction.
     pub fn verify_signature(&self) -> BlockchainResult<()> {
-        let vk = HybridVerifyingKey::from_bytes(&self.verifying_key)
-            .map_err(|e| BlockchainError::InvalidTransaction(format!("Invalid verifying key: {e}")))?;
+        let vk = HybridVerifyingKey::from_bytes(&self.verifying_key).map_err(|e| {
+            BlockchainError::InvalidTransaction(format!("Invalid verifying key: {e}"))
+        })?;
 
         let sig = HybridSignature::from_bytes(&self.signature)
             .map_err(|e| BlockchainError::InvalidTransaction(format!("Invalid signature: {e}")))?;
 
         let body = self.signable_bytes();
-        hybrid_verify(&body, &sig, &vk)
-            .map_err(|e| BlockchainError::InvalidTransaction(format!("Signature verification failed: {e}")))?;
+        hybrid_verify(&body, &sig, &vk).map_err(|e| {
+            BlockchainError::InvalidTransaction(format!("Signature verification failed: {e}"))
+        })?;
 
         Ok(())
     }
@@ -183,8 +185,9 @@ impl AnchorCircuitTx {
             .map_err(|e| BlockchainError::InvalidTransaction(format!("Invalid signature: {e}")))?;
 
         let body = self.signable_bytes();
-        hybrid_verify(&body, &sig, vk)
-            .map_err(|e| BlockchainError::InvalidTransaction(format!("Circuit anchor sig failed: {e}")))?;
+        hybrid_verify(&body, &sig, vk).map_err(|e| {
+            BlockchainError::InvalidTransaction(format!("Circuit anchor sig failed: {e}"))
+        })?;
 
         Ok(())
     }
@@ -228,14 +231,19 @@ mod tests {
         let sk = HybridSigningKey::generate().unwrap();
         let tx1 = Transaction::RegisterNode(make_register_tx(&sk, 1));
         let tx2 = Transaction::RegisterNode(make_register_tx(&sk, 2));
-        assert_ne!(tx1.tx_hash(), tx2.tx_hash(), "Different txs must produce different hashes");
+        assert_ne!(
+            tx1.tx_hash(),
+            tx2.tx_hash(),
+            "Different txs must produce different hashes"
+        );
     }
 
     #[test]
     fn test_register_node_signature_roundtrip() {
         let sk = HybridSigningKey::generate().unwrap();
         let tx = make_register_tx(&sk, 42);
-        tx.verify_signature().expect("Valid signature should verify");
+        tx.verify_signature()
+            .expect("Valid signature should verify");
     }
 
     #[test]
@@ -284,7 +292,8 @@ mod tests {
         let sig = sk.sign(&body).unwrap();
         tx.signature = sig.to_bytes();
 
-        tx.verify_signature(&vk).expect("Circuit anchor signature should verify");
+        tx.verify_signature(&vk)
+            .expect("Circuit anchor signature should verify");
     }
 
     #[test]

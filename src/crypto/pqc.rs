@@ -105,13 +105,12 @@ impl PqcKeyPair {
     pub fn generate() -> CryptoResult<Self> {
         oqs::init();
 
-        let kem = Kem::new(KEM_ALGORITHM).map_err(|e| {
-            CryptoError::PqcKeyGenFailed(format!("Failed to init ML-KEM-768: {e}"))
-        })?;
+        let kem = Kem::new(KEM_ALGORITHM)
+            .map_err(|e| CryptoError::PqcKeyGenFailed(format!("Failed to init ML-KEM-768: {e}")))?;
 
-        let (public_key, secret_key) = kem.keypair().map_err(|e| {
-            CryptoError::PqcKeyGenFailed(format!("Keypair generation failed: {e}"))
-        })?;
+        let (public_key, secret_key) = kem
+            .keypair()
+            .map_err(|e| CryptoError::PqcKeyGenFailed(format!("Keypair generation failed: {e}")))?;
 
         log::info!(
             "Generated ML-KEM-768 key pair (pk: {} bytes, sk: {} bytes)",
@@ -137,9 +136,9 @@ impl PqcKeyPair {
             CryptoError::PqcKeyGenFailed(format!("Failed to init {}: {e}", level.label()))
         })?;
 
-        let (public_key, secret_key) = kem.keypair().map_err(|e| {
-            CryptoError::PqcKeyGenFailed(format!("Keypair generation failed: {e}"))
-        })?;
+        let (public_key, secret_key) = kem
+            .keypair()
+            .map_err(|e| CryptoError::PqcKeyGenFailed(format!("Keypair generation failed: {e}")))?;
 
         log::info!(
             "Generated {} key pair (pk: {} bytes, sk: {} bytes)",
@@ -170,10 +169,10 @@ impl PqcKeyPair {
     /// - `ciphertext`: included in the onion layer for this node
     /// - `shared_secret`: used to derive the AES-256-GCM key for this layer
     pub fn encapsulate(&self) -> CryptoResult<PqcEncapsulation> {
-        let (ciphertext, shared_secret) =
-            self.kem.encapsulate(&self.public_key).map_err(|e| {
-                CryptoError::PqcEncapsFailed(format!("Encapsulation failed: {e}"))
-            })?;
+        let (ciphertext, shared_secret) = self
+            .kem
+            .encapsulate(&self.public_key)
+            .map_err(|e| CryptoError::PqcEncapsFailed(format!("Encapsulation failed: {e}")))?;
 
         log::debug!(
             "ML-KEM-768 encapsulation: ct={} bytes, ss={} bytes",
@@ -196,22 +195,18 @@ impl PqcKeyPair {
     ) -> CryptoResult<PqcEncapsulation> {
         oqs::init();
 
-        let kem = Kem::new(KEM_ALGORITHM).map_err(|e| {
-            CryptoError::PqcEncapsFailed(format!("Failed to init ML-KEM-768: {e}"))
-        })?;
+        let kem = Kem::new(KEM_ALGORITHM)
+            .map_err(|e| CryptoError::PqcEncapsFailed(format!("Failed to init ML-KEM-768: {e}")))?;
 
         let pk_ref = kem
             .public_key_from_bytes(&public_key.bytes)
             .ok_or_else(|| {
-                CryptoError::InvalidKeyMaterial(
-                    "Invalid ML-KEM-768 public key bytes".into(),
-                )
+                CryptoError::InvalidKeyMaterial("Invalid ML-KEM-768 public key bytes".into())
             })?;
 
-        let (ciphertext, shared_secret) =
-            kem.encapsulate(pk_ref).map_err(|e| {
-                CryptoError::PqcEncapsFailed(format!("Encapsulation failed: {e}"))
-            })?;
+        let (ciphertext, shared_secret) = kem
+            .encapsulate(pk_ref)
+            .map_err(|e| CryptoError::PqcEncapsFailed(format!("Encapsulation failed: {e}")))?;
 
         Ok(PqcEncapsulation {
             ciphertext: ciphertext.into_vec(),
@@ -233,9 +228,10 @@ impl PqcKeyPair {
             ))
         })?;
 
-        let shared_secret = self.kem.decapsulate(&self.secret_key, ct_ref).map_err(|e| {
-            CryptoError::PqcDecapsFailed(format!("Decapsulation failed: {e}"))
-        })?;
+        let shared_secret = self
+            .kem
+            .decapsulate(&self.secret_key, ct_ref)
+            .map_err(|e| CryptoError::PqcDecapsFailed(format!("Decapsulation failed: {e}")))?;
 
         log::debug!(
             "ML-KEM-768 decapsulation: recovered {} byte shared secret",
@@ -269,8 +265,14 @@ impl PqcKeyPair {
 pub fn print_parameters() {
     oqs::init();
     for (level, header) in [
-        (PqcLevel::MlKem768, "=== ML-KEM-768 Parameters (NIST Level 3 — default) ==="),
-        (PqcLevel::MlKem1024, "=== ML-KEM-1024 Parameters (NIST Level 5 — defense-grade) ==="),
+        (
+            PqcLevel::MlKem768,
+            "=== ML-KEM-768 Parameters (NIST Level 3 — default) ===",
+        ),
+        (
+            PqcLevel::MlKem1024,
+            "=== ML-KEM-1024 Parameters (NIST Level 5 — defense-grade) ===",
+        ),
     ] {
         if let Ok(kem) = Kem::new(level.algorithm()) {
             println!("{header}");
@@ -289,9 +291,21 @@ mod tests {
     #[test]
     fn test_keygen() {
         let kp = PqcKeyPair::generate().expect("Key generation should succeed");
-        assert_eq!(kp.public_key_size(), 1184, "ML-KEM-768 pk should be 1184 bytes");
-        assert_eq!(kp.ciphertext_size(), 1088, "ML-KEM-768 ct should be 1088 bytes");
-        assert_eq!(kp.shared_secret_size(), 32, "Shared secret should be 32 bytes");
+        assert_eq!(
+            kp.public_key_size(),
+            1184,
+            "ML-KEM-768 pk should be 1184 bytes"
+        );
+        assert_eq!(
+            kp.ciphertext_size(),
+            1088,
+            "ML-KEM-768 ct should be 1088 bytes"
+        );
+        assert_eq!(
+            kp.shared_secret_size(),
+            32,
+            "Shared secret should be 32 bytes"
+        );
     }
 
     #[test]
@@ -301,9 +315,21 @@ mod tests {
         let kp = PqcKeyPair::generate_with_level(PqcLevel::MlKem1024)
             .expect("ML-KEM-1024 keygen should succeed");
 
-        assert_eq!(kp.public_key_size(), 1568, "ML-KEM-1024 pk should be 1568 bytes");
-        assert_eq!(kp.ciphertext_size(), 1568, "ML-KEM-1024 ct should be 1568 bytes");
-        assert_eq!(kp.shared_secret_size(), 32, "Shared secret should be 32 bytes");
+        assert_eq!(
+            kp.public_key_size(),
+            1568,
+            "ML-KEM-1024 pk should be 1568 bytes"
+        );
+        assert_eq!(
+            kp.ciphertext_size(),
+            1568,
+            "ML-KEM-1024 ct should be 1568 bytes"
+        );
+        assert_eq!(
+            kp.shared_secret_size(),
+            32,
+            "Shared secret should be 32 bytes"
+        );
 
         let encaps = kp.encapsulate().expect("Encapsulation should succeed");
         let recovered = kp

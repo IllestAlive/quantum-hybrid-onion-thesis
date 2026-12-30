@@ -38,8 +38,7 @@ impl Circuit {
             )));
         }
 
-        let path: Vec<NodePublicInfo> =
-            nodes.iter().map(|n| n.public_info()).collect();
+        let path: Vec<NodePublicInfo> = nodes.iter().map(|n| n.public_info()).collect();
 
         log::info!(
             "Built circuit with {} nodes: [{}]",

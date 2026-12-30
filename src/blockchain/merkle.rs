@@ -73,7 +73,7 @@ impl MerkleTree {
         let mut current_layer: Vec<[u8; 32]> = hashes.to_vec();
 
         // If odd number of leaves, duplicate the last one
-        if current_layer.len() > 1 && current_layer.len() % 2 != 0 {
+        if current_layer.len() > 1 && !current_layer.len().is_multiple_of(2) {
             current_layer.push(*current_layer.last().unwrap());
         }
 
@@ -81,7 +81,7 @@ impl MerkleTree {
 
         // Build tree bottom-up
         while current_layer.len() > 1 {
-            let mut next_layer = Vec::with_capacity((current_layer.len() + 1) / 2);
+            let mut next_layer = Vec::with_capacity(current_layer.len().div_ceil(2));
 
             for pair in current_layer.chunks(2) {
                 if pair.len() == 2 {
@@ -139,12 +139,20 @@ impl MerkleTree {
         let mut idx = leaf_index;
 
         for layer in &self.layers[..self.layers.len().saturating_sub(1)] {
-            let sibling_idx = if idx % 2 == 0 { idx + 1 } else { idx - 1 };
+            let sibling_idx = if idx.is_multiple_of(2) {
+                idx + 1
+            } else {
+                idx - 1
+            };
 
             if sibling_idx < layer.len() {
                 siblings.push(ProofStep {
                     hash: layer[sibling_idx],
-                    side: if idx % 2 == 0 { Side::Right } else { Side::Left },
+                    side: if idx.is_multiple_of(2) {
+                        Side::Right
+                    } else {
+                        Side::Left
+                    },
                 });
             }
 
@@ -210,7 +218,9 @@ mod tests {
 
     #[test]
     fn test_four_leaves() {
-        let hashes: Vec<[u8; 32]> = (0..4).map(|i| make_hash(format!("tx{i}").as_bytes())).collect();
+        let hashes: Vec<[u8; 32]> = (0..4)
+            .map(|i| make_hash(format!("tx{i}").as_bytes()))
+            .collect();
         let tree = MerkleTree::from_tx_hashes(&hashes);
 
         let h01 = hash_pair(&hashes[0], &hashes[1]);
@@ -221,7 +231,9 @@ mod tests {
 
     #[test]
     fn test_odd_leaves_duplicated() {
-        let hashes: Vec<[u8; 32]> = (0..3).map(|i| make_hash(format!("tx{i}").as_bytes())).collect();
+        let hashes: Vec<[u8; 32]> = (0..3)
+            .map(|i| make_hash(format!("tx{i}").as_bytes()))
+            .collect();
         let tree = MerkleTree::from_tx_hashes(&hashes);
         // 3 leaves → duplicate last: [tx0, tx1, tx2, tx2]
         assert_ne!(tree.root(), [0u8; 32]);
@@ -243,13 +255,17 @@ mod tests {
 
     #[test]
     fn test_proof_verification_7_leaves() {
-        let hashes: Vec<[u8; 32]> = (0..7).map(|i| make_hash(format!("tx{i}").as_bytes())).collect();
+        let hashes: Vec<[u8; 32]> = (0..7)
+            .map(|i| make_hash(format!("tx{i}").as_bytes()))
+            .collect();
         let tree = MerkleTree::from_tx_hashes(&hashes);
         let root = tree.root();
 
         // Verify proof for every leaf
         for (i, hash) in hashes.iter().enumerate() {
-            let proof = tree.proof(i).expect(&format!("Proof for leaf {i} should exist"));
+            let proof = tree
+                .proof(i)
+                .unwrap_or_else(|| panic!("Proof for leaf {i} should exist"));
             assert!(
                 proof.verify(*hash, root),
                 "Proof for leaf {i} should verify"
@@ -280,17 +296,20 @@ mod tests {
 
         let proof0 = tree.proof(0).unwrap();
         let wrong_root = make_hash(b"wrong_root");
-        assert!(
-            !proof0.verify(h0, wrong_root),
-            "Wrong root must not verify"
-        );
+        assert!(!proof0.verify(h0, wrong_root), "Wrong root must not verify");
     }
 
     #[test]
     fn test_deterministic_root() {
-        let hashes: Vec<[u8; 32]> = (0..5).map(|i| make_hash(format!("tx{i}").as_bytes())).collect();
+        let hashes: Vec<[u8; 32]> = (0..5)
+            .map(|i| make_hash(format!("tx{i}").as_bytes()))
+            .collect();
         let tree1 = MerkleTree::from_tx_hashes(&hashes);
         let tree2 = MerkleTree::from_tx_hashes(&hashes);
-        assert_eq!(tree1.root(), tree2.root(), "Same leaves must produce same root");
+        assert_eq!(
+            tree1.root(),
+            tree2.root(),
+            "Same leaves must produce same root"
+        );
     }
 }
