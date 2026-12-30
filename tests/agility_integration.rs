@@ -83,7 +83,6 @@ async fn test_cryptographic_agility_integration() {
         };
 
         let state = Arc::new(Mutex::new(NodeState {
-            policy: None,
             blockchain: bc,
             config,
             seen_blocks: lru::LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),

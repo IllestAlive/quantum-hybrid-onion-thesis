@@ -1,19 +1,22 @@
 //! Transaction types for the quantum-resilient blockchain.
 //!
-//! Four transaction types form the core state transitions:
+//! Five transaction types form the core state transitions:
 //!
 //! - **RegisterNode**: A node joins the network, publishing its public keys
 //! - **GrantValidator**: The genesis signer admits a registered relay to PoA
+//! - **PolicyUpdate**: The genesis signer changes the relay policy
 //! - **AnchorCircuit**: An onion circuit is recorded for audit purposes
 //! - **SendMessage**: A message hash is anchored (never the plaintext)
 //!
-//! Registrations, grants and circuit anchors carry hybrid signatures. Message records
+//! Registrations, grants, policy updates and circuit anchors carry hybrid signatures. Message records
 //! have no sender signature. Transaction hashes use SHA-256 over their JSON
 //! serialization for Merkle tree inclusion.
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::blockchain::state::ThreatLevel;
+use crate::crypto::hybrid_sig::HybridSigningKey;
 use crate::crypto::hybrid_sig::{hybrid_verify, HybridSignature, HybridVerifyingKey};
 use crate::error::{BlockchainError, BlockchainResult};
 use crate::onion::node::{NodeCryptoTypeTag, NodeId};
@@ -31,6 +34,7 @@ pub enum Transaction {
     /// A message hash is recorded (plaintext is never stored on-chain).
     SendMessage(SendMessageTx),
     GrantValidator(ValidatorGrantTx),
+    PolicyUpdate(PolicyUpdate),
 }
 
 /// The operator pins the long-lived signing identity for this run. Onion
@@ -61,6 +65,61 @@ impl ValidatorGrantTx {
         let vk = HybridVerifyingKey::from_bytes(key)?;
         let sig = HybridSignature::from_bytes(&self.signature)?;
         hybrid_verify(&self.signable_bytes(genesis), &sig, &vk)?;
+        Ok(())
+    }
+}
+
+/// A policy only takes effect when its block commits. The v2 domain
+/// keeps old off-chain admin messages out of the ledger.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyUpdate {
+    pub sequence: u64,
+    pub level: ThreatLevel,
+    pub timestamp: i64,
+    signature: Vec<u8>,
+}
+
+impl PolicyUpdate {
+    fn body(&self, pin: [u8; 32]) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "qho/policy/v2",
+            pin,
+            self.sequence,
+            self.level,
+            self.timestamp,
+        ))
+        .expect("fixed policy fields")
+    }
+
+    pub fn issue(
+        genesis: &super::Block,
+        previous: u64,
+        level: ThreatLevel,
+        key: &HybridSigningKey,
+    ) -> BlockchainResult<Self> {
+        let sequence = previous
+            .checked_add(1)
+            .ok_or_else(|| BlockchainError::StateError("Policy sequence exhausted".into()))?;
+        let mut update = Self {
+            sequence,
+            level,
+            timestamp: chrono::Utc::now().timestamp_millis(),
+            signature: vec![],
+        };
+        update.signature = key.sign(&update.body(genesis.hash()))?.to_bytes();
+        Ok(update)
+    }
+
+    pub(super) fn verify(&self, pin: [u8; 32], key: &[u8]) -> BlockchainResult<()> {
+        let vk = HybridVerifyingKey::from_bytes(key)?;
+        let sig = HybridSignature::from_bytes(&self.signature)?;
+        if sig.serialized_size() != self.signature.len() {
+            return Err(BlockchainError::InvalidTransaction(
+                "Trailing policy signature data".into(),
+            ));
+        }
+        hybrid_verify(&self.body(pin), &sig, &vk)?;
         Ok(())
     }
 }
@@ -148,6 +207,7 @@ impl Transaction {
             Transaction::AnchorCircuit(tx) => tx.timestamp,
             Transaction::SendMessage(tx) => tx.timestamp,
             Transaction::GrantValidator(tx) => tx.timestamp,
+            Transaction::PolicyUpdate(tx) => tx.timestamp,
         }
     }
 }

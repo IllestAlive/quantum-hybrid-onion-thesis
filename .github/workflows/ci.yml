@@ -40,3 +40,5 @@ jobs:
         run: |
           cargo build --release --locked --bin quantum-hybrid-onion
           python3 tests/network_smoke.py
+      - name: Verify persistent restarts and validator catch-up
+        run: python3 tests/persistence_smoke.py

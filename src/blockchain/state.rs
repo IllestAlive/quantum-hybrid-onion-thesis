@@ -99,6 +99,7 @@ struct Bootstrap {
 pub struct ChainState {
     bootstrap: Option<Bootstrap>,
     pub(super) grant_sequence: u64,
+    pub policy_sequence: u64,
     /// Registered nodes: node_id -> RegisteredNode
     pub node_registry: HashMap<NodeId, RegisteredNode>,
     /// Anchored circuits: circuit_id -> AnchorCircuitTx
@@ -117,6 +118,7 @@ impl ChainState {
         Self {
             bootstrap: None,
             grant_sequence: 0,
+            policy_sequence: 0,
             node_registry: HashMap::new(),
             circuit_registry: HashMap::new(),
             message_log: HashMap::new(),
@@ -159,6 +161,18 @@ impl ChainState {
     pub fn validate_tx(&self, tx: &Transaction) -> BlockchainResult<()> {
         match tx {
             Transaction::RegisterNode(reg) => self.validate_registration(reg),
+            Transaction::PolicyUpdate(update) => {
+                let seed = self
+                    .bootstrap
+                    .as_ref()
+                    .ok_or_else(|| BlockchainError::StateError("Missing genesis".into()))?;
+                if update.sequence <= self.policy_sequence {
+                    return Err(BlockchainError::InvalidTransaction(
+                        "Stale policy update".into(),
+                    ));
+                }
+                update.verify(seed.hash, &seed.key)
+            }
             Transaction::GrantValidator(grant) => {
                 let seed = self
                     .bootstrap
@@ -212,6 +226,10 @@ impl ChainState {
         // A peer's block may be the first time we see this transaction.
         self.validate_tx(tx)?;
         match tx {
+            Transaction::PolicyUpdate(update) => {
+                self.policy_sequence = update.sequence;
+                self.threat_level = update.level;
+            }
             Transaction::GrantValidator(grant) => self.grant_sequence = grant.sequence,
             Transaction::RegisterNode(reg) => {
                 let vk = HybridVerifyingKey::from_bytes(&reg.verifying_key)

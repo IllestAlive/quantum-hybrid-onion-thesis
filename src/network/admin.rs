@@ -6,16 +6,14 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
-use super::auth::PolicyUpdate;
-use super::node_process::{apply_policy, NodeState};
+use super::node_process::NodeState;
 use super::protocol::{CONNECT_TIMEOUT, IO_TIMEOUT};
 use super::PeerManager;
-use crate::blockchain::ThreatLevel;
+use crate::blockchain::{PolicyUpdate, ThreatLevel, Transaction};
 use crate::crypto::hybrid_sig::HybridSigningKey;
-use crate::onion::node::OnionNode;
 
 fn local_uid() -> io::Result<u32> {
     // The kernel supplies the identity on both ends of a local socket pair.
@@ -106,7 +104,7 @@ pub(super) fn serve(
     path: &Path,
     state: Arc<Mutex<NodeState>>,
     peers: Arc<PeerManager>,
-    onion: Arc<RwLock<OnionNode>>,
+    ready: Arc<std::sync::atomic::AtomicBool>,
     key: Arc<HybridSigningKey>,
 ) -> io::Result<()> {
     let uid = local_uid()?;
@@ -120,9 +118,11 @@ pub(super) fn serve(
     }
     let listener = UnixListener::bind(path)?;
     tokio::spawn(async move {
-        // Serialize local requests so the next sequence is allocated after the last commit.
+        // Serialize requests so queued commands also advance the next sequence.
         while let Ok((mut stream, _)) = listener.accept().await {
-            if check_peer(&stream, uid).is_err() {
+            if !ready.load(std::sync::atomic::Ordering::Acquire)
+                || check_peer(&stream, uid).is_err()
+            {
                 continue;
             }
             // Bound socket I/O only. Never cancel an accepted policy halfway through.
@@ -151,21 +151,25 @@ pub(super) fn serve(
                     continue;
                 }
             };
-            let issued = {
-                let s = state.lock().await;
-                PolicyUpdate::issue(&s.blockchain.blocks[0], s.policy_sequence(), level, &key)
+            let queued = {
+                let mut s = state.lock().await;
+                let chain = &mut s.blockchain;
+                PolicyUpdate::issue(&chain.blocks[0], chain.last_policy_sequence(), level, &key)
+                    .and_then(|update| {
+                        let sequence = update.sequence;
+                        let tx = Transaction::PolicyUpdate(update);
+                        chain.add_transaction(tx.clone())?;
+                        Ok((sequence, tx))
+                    })
             };
-            match issued {
-                Ok(update) => {
-                    let sequence = update.sequence;
-                    match apply_policy(update, &state, &peers, &onion, &key).await {
-                        Ok(()) => {
-                            acknowledge(&mut stream, sequence).await;
-                        }
-                        Err(e) => log::error!("Policy update failed: {e}"),
-                    }
+            match queued {
+                Ok((sequence, tx)) => {
+                    acknowledge(&mut stream, sequence).await;
+                    peers
+                        .broadcast(&super::NetMessage::NewTransaction(tx))
+                        .await;
                 }
-                Err(e) => log::error!("Policy signing failed: {e}"),
+                Err(err) => log::error!("Policy rejected: {err}"),
             }
         }
     });

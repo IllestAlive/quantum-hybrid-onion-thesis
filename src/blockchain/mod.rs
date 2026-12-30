@@ -2,7 +2,7 @@
 //!
 //! Purpose-built blockchain with native hybrid PQC signature verification.
 //!
-//! - [`transaction`] — Transaction types (RegisterNode, GrantValidator, AnchorCircuit, SendMessage)
+//! - [`transaction`] — Transaction types (RegisterNode, GrantValidator, PolicyUpdate, AnchorCircuit, SendMessage)
 //! - [`merkle`] — SHA-256 binary Merkle tree with proof generation/verification
 //! - [`block`] — Block structure with hybrid PQC-signed headers
 //! - [`state`] — In-memory chain state and node registry
@@ -22,5 +22,5 @@ pub use consensus::PoAConsensus;
 pub use merkle::{MerkleProof, MerkleTree};
 pub use state::{ChainState, ThreatLevel};
 pub use transaction::{
-    AnchorCircuitTx, RegisterNodeTx, SendMessageTx, Transaction, ValidatorGrantTx,
+    AnchorCircuitTx, PolicyUpdate, RegisterNodeTx, SendMessageTx, Transaction, ValidatorGrantTx,
 };

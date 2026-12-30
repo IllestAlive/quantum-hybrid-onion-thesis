@@ -34,6 +34,11 @@ log = "0.4"
 env_logger = "0.11"
 clap = { version = "4", features = ["derive"] }
 lru = "0.12"
+age = "0.13"
+rpassword = "7"
+zeroize = "1"
+tempfile = "3"
+rusqlite = { version = "0.37", features = ["bundled"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util"] }

@@ -7,7 +7,7 @@ use std::time::Instant;
 use clap::Parser;
 
 use quantum_hybrid_onion::crypto::pqc;
-use quantum_hybrid_onion::network::node_process::NodeConfig;
+use quantum_hybrid_onion::network::node_process::{run_with_storage, NodeConfig, Persistence};
 use quantum_hybrid_onion::onion::circuit::Circuit;
 use quantum_hybrid_onion::onion::message::{route_message_through_circuit, wrap_message};
 use quantum_hybrid_onion::onion::node::{
@@ -20,6 +20,58 @@ fn parse_pin(input: &str) -> Result<[u8; 32], String> {
     hex::decode_to_slice(input, &mut bytes)
         .map_err(|_| "Expected a 64-digit hexadecimal SHA-256 fingerprint".to_string())?;
     Ok(bytes)
+}
+
+#[derive(clap::Args)]
+struct DiskOptions {
+    /// Private directory for the encrypted identity and SQLite ledger
+    #[arg(long)]
+    data_dir: Option<std::path::PathBuf>,
+    /// Create a new identity in an empty directory. Never overwrite an existing node.
+    #[arg(long, requires = "data_dir")]
+    init: bool,
+    /// Read one line from a pipe instead of prompting on the terminal
+    #[arg(long, requires = "data_dir")]
+    passphrase_stdin: bool,
+}
+
+impl DiskOptions {
+    fn unlock(self) -> std::io::Result<Option<Persistence>> {
+        use std::io::IsTerminal;
+        let Some(directory) = self.data_dir else {
+            return Ok(None);
+        };
+        let password = if self.passphrase_stdin {
+            if std::io::stdin().is_terminal() {
+                return Err(std::io::Error::other(
+                    "Use the hidden password prompt on a terminal",
+                ));
+            }
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line)?;
+            while line.ends_with(['\r', '\n']) {
+                line.pop();
+            }
+            line
+        } else {
+            rpassword::prompt_password("Node passphrase: ")?
+        };
+        if password.is_empty() {
+            return Err(std::io::Error::other("A non-empty passphrase is required"));
+        }
+        if self.init
+            && !self.passphrase_stdin
+            && *zeroize::Zeroizing::new(rpassword::prompt_password("Repeat passphrase: ")?)
+                != password
+        {
+            return Err(std::io::Error::other("Passphrases differ"));
+        }
+        Ok(Some(Persistence {
+            directory,
+            init: self.init,
+            password: password.into(),
+        }))
+    }
 }
 
 #[derive(Parser)]
@@ -58,7 +110,9 @@ enum Commands {
 
     /// Run a blockchain node
     Node {
-        /// SHA-256 fingerprint printed locally by the seed (required for nonzero nodes)
+        #[command(flatten)]
+        disk: DiskOptions,
+        /// SHA-256 fingerprint printed locally by the seed (required when joining a new network)
         #[arg(long, value_parser = parse_pin)]
         genesis_hash: Option<[u8; 32]>,
         /// Opt into local administration on node 0, inside a private directory
@@ -175,6 +229,7 @@ fn main() {
             message,
         } => cmd_demo(nodes, pqc_interval, &profile, &message),
         Commands::Node {
+            disk,
             genesis_hash,
             admin_socket,
             node_id,
@@ -182,15 +237,29 @@ fn main() {
             peers,
             pqc_interval,
             block_interval,
-        } => cmd_node(
-            node_id,
-            port,
-            &peers,
-            pqc_interval,
-            block_interval,
-            genesis_hash,
-            admin_socket,
-        ),
+        } => {
+            let peer_ports = peers
+                .split(',')
+                .filter(|p| !p.trim().is_empty())
+                .map(|p| p.trim().parse::<u16>())
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap_or_else(|err| {
+                    eprintln!("Invalid peer port: {err}");
+                    std::process::exit(2)
+                });
+            cmd_node(
+                NodeConfig {
+                    genesis_hash,
+                    admin_socket,
+                    node_id,
+                    port,
+                    peer_ports,
+                    pqc_interval,
+                    block_interval_ms: block_interval,
+                },
+                disk,
+            );
+        }
         Commands::Send {
             genesis_hash,
             connect,
@@ -375,30 +444,18 @@ fn cmd_demo(num_nodes: usize, pqc_interval: usize, profile: &str, message: &str)
     );
 }
 
-fn cmd_node(
-    node_id: u64,
-    port: u16,
-    peers_str: &str,
-    pqc_interval: usize,
-    block_interval: u64,
-    genesis_hash: Option<[u8; 32]>,
-    admin_socket: Option<std::path::PathBuf>,
-) {
-    let peer_ports: Vec<u16> = peers_str
-        .split(',')
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
-
-    let config = NodeConfig {
-        genesis_hash,
-        admin_socket,
+fn cmd_node(config: NodeConfig, disk: DiskOptions) {
+    let NodeConfig {
         node_id,
         port,
-        peer_ports,
         pqc_interval,
         block_interval_ms: block_interval,
-    };
-
+        ..
+    } = config;
+    let options = disk.unlock().unwrap_or_else(|err| {
+        eprintln!("Identity error: {err}");
+        std::process::exit(2)
+    });
     println!("\n╔══════════════════════════════════════════════════════╗");
     println!("║   Quantum-Resilient Blockchain Node                  ║");
     println!("╠══════════════════════════════════════════════════════╣");
@@ -410,7 +467,7 @@ fn cmd_node(
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
     rt.block_on(async {
-        if let Err(e) = quantum_hybrid_onion::network::run_node(config).await {
+        if let Err(e) = run_with_storage(config, options).await {
             eprintln!("Node {} exited with error: {}", node_id, e);
             std::process::exit(1);
         }
@@ -561,7 +618,7 @@ fn cmd_set_threat_level(path: &std::path::Path, level_str: &str) {
     };
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     match rt.block_on(quantum_hybrid_onion::network::admin::submit(path, level)) {
-        Ok(sequence) => println!("Seed accepted {level:?} at policy sequence {sequence}"),
+        Ok(sequence) => println!("Seed queued {level:?} at policy sequence {sequence}"),
         Err(e) => {
             eprintln!("Failed to submit policy: {e}");
             std::process::exit(1);

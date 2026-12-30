@@ -26,57 +26,14 @@ fn sign(key: &HybridSigningKey, body: &[u8]) -> Result<Vec<u8>, NetworkError> {
         .map_err(|_| invalid("Signing failed"))
 }
 
-fn verify(genesis: &Block, body: &[u8], bytes: &[u8]) -> Result<(), NetworkError> {
-    let key = HybridVerifyingKey::from_bytes(&genesis.header.validator_vk)
-        .map_err(|_| invalid("Invalid genesis key"))?;
+fn verify(vk: &[u8], body: &[u8], bytes: &[u8]) -> Result<(), NetworkError> {
+    let key = HybridVerifyingKey::from_bytes(vk).map_err(|_| invalid("Invalid genesis key"))?;
     let signature =
         HybridSignature::from_bytes(bytes).map_err(|_| invalid("Invalid signature encoding"))?;
     if signature.serialized_size() != bytes.len() {
         return Err(invalid("Trailing signature data"));
     }
     hybrid_verify(body, &signature, &key).map_err(|_| invalid("Invalid operator signature"))
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PolicyUpdate {
-    pub sequence: u64,
-    pub level: ThreatLevel,
-    signature: Vec<u8>,
-}
-
-impl PolicyUpdate {
-    fn body(genesis: &Block, sequence: u64, level: ThreatLevel) -> Result<Vec<u8>, NetworkError> {
-        encode(("qho/policy/v1", genesis.hash(), sequence, level))
-    }
-
-    pub(super) fn issue(
-        genesis: &Block,
-        previous: u64,
-        level: ThreatLevel,
-        key: &HybridSigningKey,
-    ) -> Result<Self, NetworkError> {
-        let sequence = previous
-            .checked_add(1)
-            .ok_or_else(|| invalid("Policy sequence exhausted"))?;
-        let signature = sign(key, &Self::body(genesis, sequence, level)?)?;
-        Ok(Self {
-            sequence,
-            level,
-            signature,
-        })
-    }
-
-    pub(super) fn verify(&self, genesis: &Block) -> Result<(), NetworkError> {
-        if self.sequence == 0 {
-            return Err(invalid("Missing policy sequence"));
-        }
-        verify(
-            genesis,
-            &Self::body(genesis, self.sequence, self.level)?,
-            &self.signature,
-        )
-    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -91,7 +48,6 @@ pub enum Query {
 pub enum Answer {
     Chain {
         blocks: Vec<Block>,
-        policy: Option<PolicyUpdate>,
     },
     Nodes(Vec<RegisteredNodeInfo>),
     State {
@@ -112,11 +68,10 @@ pub enum Answer {
 }
 
 impl Query {
-    pub(super) fn answer(&self, chain: &Blockchain, policy: Option<PolicyUpdate>) -> Answer {
+    pub(super) fn answer(&self, chain: &Blockchain) -> Answer {
         match self {
             Self::Chain => Answer::Chain {
                 blocks: chain.blocks.clone(),
-                policy,
             },
             Self::Nodes => Answer::Nodes(chain.state.registered_node_infos()),
             Self::State => {
@@ -159,6 +114,7 @@ impl Query {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SeedReply {
     genesis: Block,
+    responder: u64,
     answer: Answer,
     signature: Vec<u8>,
 }
@@ -171,19 +127,25 @@ impl SeedReply {
         nonce: [u8; 32],
         query: &Query,
         answer: &Answer,
+        responder: u64,
     ) -> Result<Vec<u8>, NetworkError> {
-        encode(("qho/seed/v1", pin, nonce, query, answer))
+        encode(("qho/reply/v2", pin, nonce, query, answer, responder))
     }
 
     pub(super) fn issue(
+        responder: u64,
         genesis: Block,
         nonce: [u8; 32],
         query: &Query,
         answer: Answer,
         key: &HybridSigningKey,
     ) -> Result<Self, NetworkError> {
-        let signature = sign(key, &Self::body(genesis.hash(), nonce, query, &answer)?)?;
+        let signature = sign(
+            key,
+            &Self::body(genesis.hash(), nonce, query, &answer, responder)?,
+        )?;
         Ok(Self {
+            responder,
             genesis,
             answer,
             signature,
@@ -194,16 +156,30 @@ impl SeedReply {
         if self.genesis.hash() != pin || self.genesis.header.validator_id != 0 {
             return Err(invalid("Genesis fingerprint mismatch"));
         }
-        let body = Self::body(pin, nonce, query, &self.answer)?;
-        verify(&self.genesis, &body, &self.signature)?;
-        if let Answer::Chain { blocks, policy } = &self.answer {
-            if blocks.first() != Some(&self.genesis) {
-                return Err(invalid("Chain does not start at the pinned genesis"));
+        let body = Self::body(pin, nonce, query, &self.answer, self.responder)?;
+        let mut vk = self.genesis.header.validator_vk.clone();
+        if let Answer::Chain { blocks } = &self.answer {
+            if !matches!(query, Query::Chain) || blocks.first() != Some(&self.genesis) {
+                return Err(invalid("Unexpected chain or genesis"));
             }
-            if let Some(update) = policy {
-                update.verify(&self.genesis)?;
+            // A peer can attest to a snapshot only with an identity from
+            // that history. The caller also checks its own trusted prefix.
+            if self.responder != 0 {
+                let mut history = Blockchain::from_trusted_genesis(self.genesis.clone())
+                    .map_err(|_| invalid("Invalid genesis"))?;
+                history
+                    .sync_chain(blocks.clone())
+                    .map_err(|_| invalid("Invalid peer history"))?;
+                vk = history
+                    .state
+                    .get_verifying_key(self.responder)
+                    .ok_or_else(|| invalid("Unregistered history responder"))?
+                    .to_bytes();
             }
+        } else if self.responder != 0 {
+            return Err(invalid("Only the seed may answer client queries"));
         }
+        verify(&vk, &body, &self.signature)?;
         Ok(self.answer)
     }
 }
@@ -213,6 +189,14 @@ pub(crate) async fn request(
     pin: BlockHash,
     query: Query,
 ) -> Result<Answer, NetworkError> {
+    Ok(request_peer(addr, pin, query).await?.1)
+}
+
+pub(super) async fn request_peer(
+    addr: &str,
+    pin: BlockHash,
+    query: Query,
+) -> Result<(u64, Answer), NetworkError> {
     let mut connection = connect(addr).await?;
     let mut nonce = [0; 32];
     OsRng.fill_bytes(&mut nonce);
@@ -225,7 +209,9 @@ pub(crate) async fn request(
     )
     .await?;
     match read_message(&mut connection.stream).await? {
-        Some(NetMessage::SeedReply(reply)) => reply.open(pin, nonce, &query),
+        Some(NetMessage::SeedReply(reply)) => {
+            Ok((reply.responder, reply.open(pin, nonce, &query)?))
+        }
         _ => Err(invalid("Expected a signed bootstrap response")),
     }
 }
@@ -235,25 +221,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn policy_requires_the_genesis_signer_and_binds_every_field() {
-        let key = HybridSigningKey::generate().unwrap();
-        let other = HybridSigningKey::generate().unwrap();
-        let genesis = Block::genesis(&key, 0).unwrap();
-        let update = PolicyUpdate::issue(&genesis, 4, ThreatLevel::High, &key).unwrap();
-        update.verify(&genesis).unwrap();
-        let mut changed = update.clone();
-        changed.sequence += 1;
-        assert!(changed.verify(&genesis).is_err());
-        changed = update.clone();
-        changed.level = ThreatLevel::Low;
-        assert!(changed.verify(&genesis).is_err());
-        let mut different = genesis.clone();
-        different.header.timestamp += 1;
-        assert!(update.verify(&different).is_err());
-        let unauthorized = PolicyUpdate::issue(&genesis, 4, ThreatLevel::High, &other).unwrap();
-        assert!(unauthorized.verify(&genesis).is_err());
-        assert!(PolicyUpdate::issue(&genesis, u64::MAX, ThreatLevel::Low, &key).is_err());
+    fn peer_replies_are_limited_to_registered_history_sources() {
         assert!(serde_json::from_str::<NetMessage>(r#"{"SetThreatLevel":"Low"}"#).is_err());
+        let key = HybridSigningKey::generate().unwrap();
+        let chain = Blockchain::new(&key, 0).unwrap();
+        let genesis = chain.blocks[0].clone();
+        for query in [Query::Chain, Query::State, Query::Nodes] {
+            let reply = SeedReply::issue(
+                1,
+                genesis.clone(),
+                [9; 32],
+                &query,
+                query.answer(&chain),
+                &key,
+            )
+            .unwrap();
+            assert!(reply.open(genesis.hash(), [9; 32], &query).is_err());
+        }
     }
 
     #[test]
@@ -263,16 +247,14 @@ mod tests {
         let pin = genesis.hash();
         let query = Query::Nodes;
         let nonce = [31; 32];
-        let reply = SeedReply::issue(genesis, nonce, &query, Answer::Nodes(vec![]), &key).unwrap();
+        let reply =
+            SeedReply::issue(0, genesis, nonce, &query, Answer::Nodes(vec![]), &key).unwrap();
         assert!(reply.clone().open(pin, nonce, &query).is_ok());
         assert!(reply.clone().open([0; 32], nonce, &query).is_err());
         assert!(reply.clone().open(pin, [5; 32], &query).is_err());
         assert!(reply.clone().open(pin, nonce, &Query::State).is_err());
         let mut tampered = reply;
-        tampered.answer = Answer::Chain {
-            blocks: vec![],
-            policy: None,
-        };
+        tampered.answer = Answer::Chain { blocks: vec![] };
         assert!(tampered.open(pin, nonce, &query).is_err());
     }
 
@@ -284,9 +266,8 @@ mod tests {
         let other = Block::genesis(&HybridSigningKey::generate().unwrap(), 0).unwrap();
         let answer = Answer::Chain {
             blocks: vec![other],
-            policy: None,
         };
-        let reply = SeedReply::issue(genesis, [2; 32], &Query::Chain, answer, &key).unwrap();
+        let reply = SeedReply::issue(0, genesis, [2; 32], &Query::Chain, answer, &key).unwrap();
         assert!(reply.open(pin, [2; 32], &Query::Chain).is_err());
     }
 }

@@ -17,9 +17,16 @@ fn snapshot(request: NetMessage, chain: &Blockchain, key: &HybridSigningKey) -> 
     else {
         panic!("expected a chain query");
     };
-    let answer = Query::Chain.answer(chain, None);
-    let signed =
-        SeedReply::issue(chain.blocks[0].clone(), nonce, &Query::Chain, answer, key).unwrap();
+    let answer = Query::Chain.answer(chain);
+    let signed = SeedReply::issue(
+        0,
+        chain.blocks[0].clone(),
+        nonce,
+        &Query::Chain,
+        answer,
+        key,
+    )
+    .unwrap();
     NetMessage::SeedReply(Box::new(signed))
 }
 
@@ -156,7 +163,6 @@ async fn stale_or_invalid_snapshots_preserve_local_history_and_grants() {
             pqc_interval: 3,
             block_interval_ms: 100,
         },
-        policy: None,
         seen_blocks: LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
         seen_transactions: LruCache::new(NonZeroUsize::new(SEEN_CACHE_CAP).unwrap()),
     };
@@ -194,9 +200,9 @@ async fn stale_or_invalid_snapshots_preserve_local_history_and_grants() {
             let response = snapshot(query, history, signer);
             write_message(&mut stream, &response).await.unwrap();
         };
-        let (result, ()) = tokio::join!(sync_from_seed(&addr, pin, &state), serve);
+        let (result, ()) = tokio::join!(sync_from_peer(&addr, pin, &state), serve);
         if case == "stale" {
-            assert!(matches!(result, Ok(None)));
+            assert!(matches!(result, Ok(0)));
         } else {
             assert!(result.is_err(), "{case}");
         }

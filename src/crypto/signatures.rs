@@ -208,6 +208,44 @@ pub fn print_ecdsa_parameters() {
     println!("  Hash:               SHA-256");
 }
 
+// Only the encrypted identity store needs access to the signing material.
+impl PqcSigningKey {
+    pub(crate) fn secret_bytes(&self) -> &[u8] {
+        self.secret_key.as_ref()
+    }
+
+    pub(crate) fn restore(public: &[u8], secret: &[u8]) -> CryptoResult<Self> {
+        oqs::init();
+        let sig =
+            Sig::new(SIG_ALGORITHM).map_err(|e| CryptoError::PqcSigKeyGenFailed(e.to_string()))?;
+        let invalid = || CryptoError::InvalidKeyMaterial("Invalid ML-DSA-65 key".into());
+        let public_key = sig
+            .public_key_from_bytes(public)
+            .ok_or_else(invalid)?
+            .to_owned();
+        let secret_key = sig
+            .secret_key_from_bytes(secret)
+            .ok_or_else(invalid)?
+            .to_owned();
+        Ok(Self {
+            sig,
+            public_key,
+            secret_key,
+        })
+    }
+}
+
+impl EcdsaSigningKey {
+    pub(crate) fn secret_bytes(&self) -> zeroize::Zeroizing<Vec<u8>> {
+        zeroize::Zeroizing::new(self.signing_key.to_bytes().to_vec())
+    }
+    pub(crate) fn restore(bytes: &[u8]) -> CryptoResult<Self> {
+        let signing_key = SigningKey::from_slice(bytes)
+            .map_err(|_| CryptoError::InvalidKeyMaterial("Invalid ECDSA key".into()))?;
+        Ok(Self { signing_key })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

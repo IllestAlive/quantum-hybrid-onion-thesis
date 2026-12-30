@@ -19,7 +19,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::timeout;
 
-use super::auth::{PolicyUpdate, Query, SeedReply};
+use super::auth::{Query, SeedReply};
 use crate::blockchain::block::Block;
 use crate::blockchain::transaction::Transaction;
 use crate::error::NetworkError;
@@ -62,8 +62,6 @@ pub enum NetMessage {
         /// SHA-256 hash of the delivered plaintext.
         message_hash: [u8; 32],
     },
-
-    SetThreatLevel(PolicyUpdate),
 }
 
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);

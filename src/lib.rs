@@ -26,6 +26,7 @@ pub mod error;
 pub mod network;
 pub mod onion;
 pub mod security;
+mod storage;
 
 /// Default PQC node interval: every 3rd node uses ML-KEM-768
 pub const DEFAULT_PQC_INTERVAL: usize = 3;

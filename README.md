@@ -36,6 +36,7 @@ In the [seven-hop comparison](#exit-placement), changing just the exit brought p
 | Record | Contents | Authentication |
 | --- | --- | --- |
 | Relay registration | Identity, address, role and public keys | Both identity signatures, with continuity checks on updates |
+| Policy update | Threat level, sequence and timestamp | Genesis signer’s hybrid signature bound to this network |
 | Validator grant | Relay ID, signing key fingerprint, sequence and timestamp | Genesis signer’s hybrid signature bound to this network |
 | Optional circuit record | Ordered relay IDs, creator and post-quantum hop count | Both signatures from the registered creator |
 | Optional message record | Content hash, circuit ID, sender ID and timestamp | No individual sender signature |
@@ -60,7 +61,7 @@ I implemented the ledger, state transitions, cryptographic composition, packet f
 
 ## Live reconfiguration
 
-A relay keeps its signing identity when it rotates its onion encryption keys. When an operator changes the threat level, relays whose roles change generate new encryption keys and submit signed updates. Repeating the same setting leaves the keys in place.
+A relay keeps its signing identity when it rotates its onion encryption keys. Once a signed policy change enters a block, relays whose roles change generate new encryption keys and submit signed updates. Repeating the same setting leaves the keys in place.
 
 Here is how the policy places post-quantum layers on a route through node IDs 0 to 6. Positions count from 1 at the entry.
 
@@ -131,7 +132,7 @@ The thesis considers an observer who records traffic at one point today and may 
 - **Confidentiality.** The exit sees plaintext. Protection on the final link depends on the final layer. Static relay keys provide no forward secrecy against later compromise.
 - **Independence.** The thesis's multi-layer probability bound assumes a bounded attacker and independent failures. Several layers can share the same library and algorithm. Counting post-quantum hops alone cannot establish a security level.
 - **Metadata.** The prototype uses deterministic paths and has no padding, mixing or cover traffic. It makes no general claim of resistance to traffic analysis.
-- **Trust.** The ledger runs in memory with one proposer per turn and no Byzantine quorum guarantee. The original experiments assumed trusted bootstrap and administration. The current code authenticates seed replies and policy updates as described below.
+- **Trust.** The ledger has one proposer per turn and no Byzantine quorum guarantee. Storage is optional. The original experiments assumed trusted bootstrap and administration. The current code authenticates seed replies and policy updates as described below.
 
 **Future work** includes introducing short-lived relay keys and measuring the network across geographically separated hosts.
 
@@ -152,12 +153,12 @@ Anyone can register an unused relay ID. Only the genesis signer (node 0 in the C
 
 A relay that goes offline can interrupt a route through it. Only an offline **authorized validator** can stall the rotation at its turn. This prototype has no timeout-based replacement or grant revocation.
 
-- **Block acceptance.** Local production, peer delivery and chain sync use the [same validation path](src/blockchain/chain.rs). Each block must match the scheduled validator and its previously trusted key. The ledger verifies registrations and circuit signatures in order before committing any changes. A failed sync leaves the previous chain intact.
+- **Block acceptance.** Local production, peer delivery and chain sync use the [same validation path](src/blockchain/chain.rs). Each block must match the scheduled validator and its previously trusted key. The ledger verifies registrations, grants, policies and circuit signatures in order before committing any changes. A failed sync leaves the previous chain intact.
 - **Registration order.** Every relay signs a positive `sequence` with its keys. The local counter starts at 1 and includes pending updates. Older or repeated values are rejected. An operator can still change the relay back to a previous mode with a fresh signed update.
-- **Bootstrap identity.** Obtain the genesis SHA-256 fingerprint from the local console of node 0 or another trusted channel. Joining nodes and clients verify a fresh challenge, the exact query and the signed response against that pin. This covers chain sync, relay discovery, the dashboard and Merkle proof queries. The first configured peer must be node 0.
-- **Operator authority.** Only node 0 can issue a policy change. Its optional Unix socket checks the caller's OS user ID. The other nodes verify both components of the genesis signer’s hybrid signature over a domain label, network fingerprint, sequence and requested level. A newer command supersedes earlier ones even when it repeats the current level. Joining nodes recover the latest policy from their authenticated snapshot.
+- **Bootstrap identity.** Obtain the genesis SHA-256 fingerprint from the local console of node 0 or another trusted channel. Joining nodes and clients verify a fresh challenge, the exact query and the signed response against that pin. This covers chain sync, relay discovery, the dashboard and Merkle proof queries. Any registered peer can serve signed chain history. Each node checks the entire extension against its trusted prefix. Clients still query node 0 for the directory, dashboard and proofs.
+- **Operator authority.** Only node 0 can issue a policy change. Its optional Unix socket checks the caller's OS user ID. The other nodes verify both components of the genesis signer’s hybrid signature over a domain label, network fingerprint, sequence, timestamp and requested level. A newer command supersedes earlier ones even when it repeats the current level. Joining and restarting nodes replay committed policy transactions in block order.
 
-Start a fresh network with the same version on every node. The new protocol rejects legacy unsigned commands. The chain, keys and policy counters are in memory. Restarting the seed creates a new network and requires distributing a new pin. A pin authenticates the seed's replies. It does not encrypt the TCP connection or make the seed trustworthy. Any process running as the seed's OS user can use its enabled management socket.
+Run the same version on every node. This version changes signed replies and moves policy updates onto the ledger. The default in-memory mode creates a new network and pin when the seed restarts. A pin authenticates the seed's replies. It does not encrypt the TCP connection or make the seed trustworthy. Any process running as the seed's OS user can use its enabled management socket.
 
 Run the [ledger regression tests](tests/registry_integrity.rs) with `cargo test --locked --release --test registry_integrity`.
 
@@ -207,11 +208,11 @@ BIN=./target/release/quantum-hybrid-onion
 "$BIN" set-threat-level --admin-socket "$SOCKET" --level critical
 ```
 
-The acknowledgement confirms that the seed accepted the command. Allow time for the signed relay updates to enter a block. Stop each node with Ctrl+C and use a fresh socket directory for the next run.
+The acknowledgement confirms that the seed queued the command. Wait for the policy block and the subsequent signed relay registrations before using the new route. Stop each node with Ctrl+C and use a fresh socket directory for the next run.
 
 ### Admit an additional validator
 
-Wait for relay 1 to register. Get its `Signing key SHA-256` value from the relay’s own console over a trusted channel. Use the seed’s local socket to authorize that exact key. Each fresh run generates new keys.
+Wait for relay 1 to register. Get its `Signing key SHA-256` value from the relay’s own console over a trusted channel. Use the seed’s local socket to authorize that exact key. In-memory nodes generate a new identity each time.
 
 ```sh
 KEY_HASH='<relay 1 signing key fingerprint>'
@@ -220,6 +221,31 @@ KEY_HASH='<relay 1 signing key fingerprint>'
 ```
 
 The command queues a grant. Once the dashboard shows two validators, nodes 0 and 1 take turns. Leave the grant out to keep one proposer.
+
+### Resume a local network
+
+For a persistent network, give each process a separate private directory from the first run. Start node 0 first, then run the second command in another terminal with its trusted pin. The CLI prompts for a passphrase. Use a fresh private socket path on each seed launch if you enable administration.
+
+```sh
+./target/release/quantum-hybrid-onion node --node-id 0 --port 9000 --data-dir "$HOME/.qho/node0" --init
+# In the second terminal
+PIN='<genesis fingerprint>'
+./target/release/quantum-hybrid-onion node --node-id 1 --port 9001 --peers 9000 --genesis-hash "$PIN" --data-dir "$HOME/.qho/node1" --init
+```
+
+**To restart**, repeat each command without `--init`. Use the original node ID and ports. Both nodes can check an explicit `--genesis-hash` against the encrypted pin. A private directory (mode `0700`) is locked while in use. Initialization requires an empty or new directory. A missing file, wrong passphrase, mismatched pin or invalid block stops recovery. Automation can pipe one line via `--passphrase-stdin`. Keep passphrases out of command arguments and logs.
+
+| File | Recovery behavior |
+| --- | --- |
+| `unlock.age` | The passphrase unlocks the per-node age key used to decrypt the identity. |
+| `identity.age` | Holds the signing identity, genesis fingerprint and latest reserved block number and hash. The node persists the reservation before signing and refuses to sign that height or any earlier one again. |
+| `chain.sqlite3` | Stores public, confirmed blocks only. Replay rebuilds the registry, validator rotation, policy and sequence numbers. |
+
+Pending transactions disappear on restart. Check the ledger before resubmitting an operator command. Onion secret keys live only in memory. After synchronization each restarted relay signs a higher-sequence registration with its fresh encryption keys. Wait for that registration to commit before sending traffic.
+
+Nodes serve verified history while waiting for peers. A restored validator waits for every other known validator. A restored seed with known loopback peers needs a peer response. A standalone seed with no peer history or configuration can resume alone. Use `--peers` to supply reachable ports if the saved addresses are out of date or the backup predates peer registration. An observed history conflict or a missing reserved block keeps production paused. There is no automatic fork selection.
+
+Back up the three files together while the process is stopped. Keep an independent copy of the pin and use the newest available peer history. If a process stops between reserving a height and saving its block, recovery needs a matching copy of that block. Rolling back the identity and every available copy of history together cannot be detected locally.
 
 ### Local network limits
 
@@ -239,9 +265,12 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --release --locked
 cargo build --release --locked --bin quantum-hybrid-onion
 python3 tests/network_smoke.py
+python3 tests/persistence_smoke.py
 ```
 
 The [network test](tests/network_smoke.py) checks the private socket requirement, rejected joins, policy changes, late registration, message delivery, validator admission and recovery from incomplete TCP and operator requests. On failure it reports each node’s last observed height, expected block and policy sequence. It uses three loopback ports beginning at 24120. Set `QHO_TEST_PORT` to change the first port.
+
+The [restart test](tests/persistence_smoke.py) uses three ports starting at 24220. It restarts a relay while the network is live, recovers a block missed by node 0, staggers shutdowns, restores an old validator backup and resends an already committed policy. Both scripts accept `QHO_TEST_PORT` and `QHO_TEST_BIN`.
 
 ### Run the TCP experiment
 

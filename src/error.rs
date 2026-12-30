@@ -67,6 +67,8 @@ pub enum OnionError {
 
 #[derive(Debug, Error)]
 pub enum BlockchainError {
+    #[error("Storage error: {0}")]
+    Storage(String),
     #[error("Cryptographic operation failed: {0}")]
     Crypto(#[from] CryptoError),
 
@@ -104,6 +106,8 @@ pub enum BlockchainError {
 
 #[derive(Debug, Error)]
 pub enum NetworkError {
+    #[error("Rejected chain sync: {0}")]
+    HistoryConflict(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

@@ -6,3 +6,7 @@
 *.swo
 /evaluation_results/
 __pycache__/
+# Local node identity and block store
+identity.age
+unlock.age
+chain.sqlite3*

@@ -359,3 +359,59 @@ fn validator_grant_requires_genesis_and_the_registered_signing_key() {
         .unwrap();
     assert_eq!(replica.tip_hash(), chain.tip_hash());
 }
+
+#[test]
+fn policy_requires_the_genesis_signer_and_binds_every_field() {
+    use quantum_hybrid_onion::blockchain::{PolicyUpdate, ThreatLevel};
+    let key = HybridSigningKey::generate().unwrap();
+    let other = HybridSigningKey::generate().unwrap();
+    let mut chain = Blockchain::new(&key, 0).unwrap();
+    let genesis = chain.blocks[0].clone();
+    let update = PolicyUpdate::issue(&genesis, 0, ThreatLevel::High, &key).unwrap();
+    let mut changed = update.clone();
+    changed.sequence += 1;
+    assert!(chain
+        .add_transaction(Transaction::PolicyUpdate(changed))
+        .is_err());
+    changed = update.clone();
+    changed.level = ThreatLevel::Low;
+    assert!(chain
+        .add_transaction(Transaction::PolicyUpdate(changed))
+        .is_err());
+    changed = update.clone();
+    changed.timestamp += 1;
+    assert!(chain
+        .add_transaction(Transaction::PolicyUpdate(changed))
+        .is_err());
+    let mut different = genesis.clone();
+    different.header.timestamp += 1;
+    for unauthorized in [
+        PolicyUpdate::issue(&different, 0, ThreatLevel::High, &key).unwrap(),
+        PolicyUpdate::issue(&genesis, 0, ThreatLevel::High, &other).unwrap(),
+    ] {
+        assert!(chain
+            .add_transaction(Transaction::PolicyUpdate(unauthorized.clone()))
+            .is_err());
+        let mut block = Block::new(
+            1,
+            genesis.hash(),
+            vec![Transaction::PolicyUpdate(unauthorized)],
+            1,
+            0,
+            &key.verifying_key(),
+        );
+        block.sign(&key).unwrap();
+        assert!(chain.receive_block(block.clone()).is_err());
+        assert!(chain.sync_chain(vec![genesis.clone(), block]).is_err());
+        assert_eq!(chain.state.policy_sequence, 0);
+    }
+    assert!(PolicyUpdate::issue(&genesis, u64::MAX, ThreatLevel::Low, &key).is_err());
+    chain
+        .add_transaction(Transaction::PolicyUpdate(update.clone()))
+        .unwrap();
+    assert!(chain
+        .add_transaction(Transaction::PolicyUpdate(update))
+        .is_err());
+    chain.produce_block(&key, 0).unwrap();
+    assert_eq!(chain.state.threat_level, ThreatLevel::High);
+}

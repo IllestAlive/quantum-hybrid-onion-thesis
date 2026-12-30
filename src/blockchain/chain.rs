@@ -26,6 +26,7 @@ use crate::onion::node::NodeId;
 
 /// The main blockchain struct coordinating all components.
 pub struct Blockchain {
+    pub(crate) store: Option<crate::storage::Store>,
     /// All blocks in the chain, from genesis (index 0) onwards.
     pub blocks: Vec<Block>,
     /// Current chain state derived from all applied transactions.
@@ -65,6 +66,7 @@ impl Blockchain {
         let mut consensus = PoAConsensus::new();
         consensus.add_validator(genesis.header.validator_id);
         Ok(Self {
+            store: None,
             blocks: vec![genesis],
             state,
             consensus,
@@ -126,8 +128,25 @@ impl Blockchain {
         Ok(sequence)
     }
 
+    pub fn last_policy_sequence(&self) -> u64 {
+        self.pending_txs
+            .iter()
+            .rev()
+            .find_map(|tx| match tx {
+                Transaction::PolicyUpdate(update) => Some(update.sequence),
+                _ => None,
+            })
+            .unwrap_or(self.state.policy_sequence)
+    }
+
     pub fn add_transaction(&mut self, tx: Transaction) -> BlockchainResult<()> {
         self.state.validate_tx(&tx)?;
+        if matches!(&tx, Transaction::PolicyUpdate(u) if u.sequence <= self.last_policy_sequence())
+        {
+            return Err(BlockchainError::InvalidTransaction(
+                "Stale pending policy".into(),
+            ));
+        }
         if let Transaction::GrantValidator(grant) = &tx {
             if grant.sequence <= self.last_grant_sequence()
                 || self.consensus.validators().contains(&grant.node_id)
@@ -160,7 +179,7 @@ impl Blockchain {
         signing_key: &HybridSigningKey,
         validator_id: NodeId,
     ) -> BlockchainResult<Block> {
-        let mut block = Block::new(
+        let block = Block::new(
             self.height(),
             self.tip_hash(),
             self.pending_txs.clone(),
@@ -168,13 +187,12 @@ impl Blockchain {
             validator_id,
             &signing_key.verifying_key(),
         );
-        block.sign(signing_key)?;
-        self.receive_block(block.clone())?;
-        Ok(block)
+        self.append_verified(std::iter::once(block), Some(signing_key))?;
+        Ok(self.blocks.last().expect("just appended one block").clone())
     }
 
     pub fn receive_block(&mut self, block: Block) -> BlockchainResult<()> {
-        self.append_verified(std::iter::once(block))
+        self.append_verified(std::iter::once(block), None)
     }
 
     /// Extend only the chain we already trust. This PoA prototype has no fork-choice proof.
@@ -184,12 +202,13 @@ impl Blockchain {
                 "Sync conflicts with local history".into(),
             ));
         }
-        self.append_verified(blocks.into_iter().skip(self.blocks.len()))
+        self.append_verified(blocks.into_iter().skip(self.blocks.len()), None)
     }
 
     fn append_verified(
         &mut self,
         blocks: impl ExactSizeIterator<Item = Block>,
+        local_signer: Option<&HybridSigningKey>,
     ) -> BlockchainResult<()> {
         if blocks.len() == 0 {
             return Ok(());
@@ -200,7 +219,7 @@ impl Blockchain {
         let mut consensus = self.consensus.clone();
         let mut prev_hash = self.tip_hash();
         let mut accepted = Vec::with_capacity(blocks.len());
-        for block in blocks {
+        for mut block in blocks {
             let number = self.height() + accepted.len() as u64;
             let header = &block.header;
             if header.block_number != number {
@@ -234,7 +253,9 @@ impl Blockchain {
                     "Signing key mismatch for validator {expected}"
                 )));
             }
-            block.validate(&prev_hash)?;
+            if local_signer.is_none() {
+                block.validate(&prev_hash)?;
+            }
             for tx in &block.transactions {
                 state.apply_tx(tx, number)?;
                 if let Transaction::GrantValidator(grant) = tx {
@@ -246,11 +267,22 @@ impl Blockchain {
                     consensus.add_validator(grant.node_id);
                 }
             }
+            // Don't burn a signing height on an invalid local candidate.
+            if let Some(key) = local_signer {
+                if let Some(store) = &mut self.store {
+                    store.reserve(&block)?;
+                }
+                block.sign(key)?;
+                block.validate(&prev_hash)?;
+            }
             prev_hash = block.hash();
             state.height = number + 1;
             accepted.push(block);
         }
 
+        if let Some(store) = &mut self.store {
+            store.append(&accepted)?;
+        }
         // A peer may have committed our queued rotation, or a newer one.
         if !self.pending_txs.is_empty() {
             let included: HashSet<_> = accepted
