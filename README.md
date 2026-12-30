@@ -1,5 +1,7 @@
 # Quantum Resilient Hybrid Onion Layered Blockchain Application
 
+[![Rust CI](https://github.com/IllestAlive/quantum-hybrid-onion-thesis/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/IllestAlive/quantum-hybrid-onion-thesis/actions/workflows/ci.yml)
+
 **[Veysel Güzelsöz](https://github.com/IllestAlive)** · Master's thesis · 2026<br>
 MSc in Applied Computer Science · Computer Engineering specialisation<br>
 Wrocław University of Science and Technology · Supervised by Prof. Michał Kędziora
@@ -189,6 +191,20 @@ BIN=./target/release/quantum-hybrid-onion
 ```
 
 The acknowledgement confirms that the seed accepted the command. Allow time for the signed relay updates to enter a block. Stop each node with Ctrl+C and use a fresh socket directory for the next run.
+
+### Automated checks
+
+[GitHub Actions](.github/workflows/ci.yml) runs on pushes to `main` and on pull requests. To reproduce the checks locally on Linux or macOS, run these commands from the repository root.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --release --locked
+cargo build --release --locked --bin quantum-hybrid-onion
+python3 tests/network_smoke.py
+```
+
+The [network test](tests/network_smoke.py) checks the private socket requirement, rejected joins, policy changes, late registration and message delivery. It uses three loopback ports beginning at 24120. Set `QHO_TEST_PORT` to change the first port.
 
 ### Run the TCP experiment
 
