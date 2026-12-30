@@ -1,0 +1,8 @@
+/target/
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+/evaluation_results/
+__pycache__/

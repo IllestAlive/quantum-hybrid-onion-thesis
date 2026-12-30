@@ -8,7 +8,7 @@ I designed and implemented a permissioned blockchain and a multi-process onion r
 
 ![A relay registers its keys on the ledger. The sender reads the registry and builds a seven-layer onion. Nodes three and six use ML-KEM-768. Each TCP node removes one layer until the exit recovers the message.](figures/circuit.png)
 
-[Architecture](#architecture) · [Live reconfiguration](#live-reconfiguration) · [Exit placement](#exit-placement) · [Network measurements](#network-measurements) · [Security model](#security-model) · [Citation](#citation)
+[Run the prototype](#run-the-prototype) · [Architecture](#architecture) · [Live reconfiguration](#live-reconfiguration) · [Exit placement](#exit-placement) · [Network measurements](#network-measurements) · [Security model](#security-model) · [Citation](#citation)
 
 ## Research question
 
@@ -129,12 +129,55 @@ The thesis considers an observer who records traffic at one point today and may 
 
 **Future work** includes authenticating policy changes, strengthening validator identity checks, introducing short-lived relay keys and measuring the network across geographically separated hosts.
 
+## Run the prototype
+
+The [Rust implementation](src/) includes the ledger, onion network and command-line client. Use a local development machine and synthetic messages. The exit logs the delivered plaintext.
+
+### Try a seven-hop circuit
+
+Install Rust through rustup, a C compiler, CMake, Clang with libclang, pkg-config and OpenSSL development headers. The [toolchain file](rust-toolchain.toml) selects Rust 1.94.0. Native dependencies can take a few minutes to compile on the first build.
+
+```sh
+git clone https://github.com/IllestAlive/quantum-hybrid-onion-thesis.git
+cd quantum-hybrid-onion-thesis
+cargo test --release --locked
+cargo build --release --locked --bin quantum-hybrid-onion
+./target/release/quantum-hybrid-onion demo --nodes 7 --profile exit-hardened --message "Hello from Wroclaw over seven onion hops!"
+```
+
+This 41-byte example should produce a 3,677-byte onion, with post-quantum hops at positions 3, 6 and 7. The exit should recover the original message. This demo runs in one process. To compare the profiles above, change `exit-hardened` to `standard` or `defense-grade` and keep the message fixed.
+
+### Run the TCP experiment
+
+With the release binary built, run the [measurement script](scripts/measure_e2e_tcp.py) using Python 3.8 or later. It starts local node processes, waits for registrations, sends tagged messages and stops the processes it started.
+
+```sh
+python3 scripts/measure_e2e_tcp.py --nodes 3 --sends 40
+python3 scripts/measure_e2e_tcp.py --nodes 7 --sends 40
+```
+
+The script uses loopback ports starting at 9100 and writes a CSV per network size under `evaluation_results/`. A repeat run replaces the CSV for that size. Use `--port-base` to select a different range. For in-process measurements, run `cargo bench --locked --bench crypto_benchmarks` or `cargo bench --locked --bench blockchain_benchmarks`.
+
+<details>
+<summary><strong>Where to start reading the code</strong></summary>
+
+| Question | Source |
+| --- | --- |
+| How does a sender turn the registry into a route? | [Messaging client](src/app/client.rs) and [circuit construction](src/onion/circuit.rs) |
+| How do nodes forward a packet or change roles? | [Node process](src/network/node_process.rs) and [TCP protocol](src/network/protocol.rs) |
+| How are the two signature checks combined? | [Hybrid signatures](src/crypto/hybrid_sig.rs) |
+| How are layers created and removed? | [Key establishment](src/crypto/hybrid.rs) and [onion messages](src/onion/message.rs) |
+| How does the ledger validate updates and inclusion proofs? | [Registry state](src/blockchain/state.rs) and [Merkle tree](src/blockchain/merkle.rs) |
+| Where are the checks and timing experiments? | [Integration tests](tests/) and [Criterion benchmarks](benches/) |
+
+</details>
+
 ## Citation
 
 Güzelsöz, Veysel (2026). *Quantum Resilient Hybrid Onion Layered Blockchain Application*. Master's thesis in Applied Computer Science, Wrocław University of Science and Technology.
 
 [Machine-readable citation](CITATION.cff) · [Author profile](https://github.com/IllestAlive)
 
-This public overview contains the system design and selected results. The implementation and full thesis manuscript remain private.
+The source code, tests and benchmark harnesses accompany this research overview. The full thesis manuscript remains private. No open-source license is granted for this release. Third-party dependencies retain their own licenses.
 
 © 2026 Veysel Güzelsöz. All rights reserved.

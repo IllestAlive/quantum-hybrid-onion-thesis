@@ -1,0 +1,55 @@
+[package]
+name = "quantum-hybrid-onion"
+version = "0.1.0"
+edition = "2021"
+authors = ["Veysel Güzelsöz"]
+description = "Quantum-resilient hybrid onion-layered blockchain application"
+publish = false
+
+[dependencies]
+# Post-quantum cryptography via Open Quantum Safe
+oqs = "0.10"
+
+# Classical cryptography
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+k256 = { version = "0.13", features = ["ecdsa-core", "sha256"] }
+aes-gcm = "0.10"
+hkdf = "0.12"
+sha2 = "0.10"
+
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# Time
+chrono = "0.4"
+
+# Utilities
+rand = "0.8"
+rand_core = { version = "0.6", features = ["getrandom"] }
+thiserror = "2"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+env_logger = "0.11"
+clap = { version = "4", features = ["derive"] }
+lru = "0.12"
+
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+
+[[bench]]
+name = "crypto_benchmarks"
+harness = false
+
+[[bench]]
+name = "blockchain_benchmarks"
+harness = false
+
+[profile.release]
+opt-level = 3
+lto = true
+
+[[bin]]
+name = "security_report"
+path = "src/bin/security_report.rs"
