@@ -106,7 +106,7 @@ fn invalid_registration_rolls_back_the_whole_block_and_sync_batch() {
     assert!(replica.sync_chain(history).is_err());
     assert_eq!(replica.height(), 1);
     assert!(replica.state.node_registry.is_empty());
-    assert!(replica.consensus.validators().is_empty());
+    assert_eq!(replica.consensus.validators(), &[0]);
 }
 
 #[test]
@@ -197,6 +197,11 @@ fn sync_rejects_forks_and_wrong_proposers() {
         .add_transaction(registration(&other, OnionNode::new_classical(1), 1))
         .unwrap();
     chain.produce_block(&owner, 0).unwrap();
+    chain
+        .grant_validator(&owner, 1, other.verifying_key().fingerprint())
+        .unwrap();
+    chain.produce_block(&owner, 0).unwrap(); // grant committed at #3
+    chain.produce_block(&owner, 0).unwrap(); // #4 still belongs to genesis
     assert!(chain.produce_block(&owner, 0).is_err());
     let mut history = chain.blocks.clone();
     history.push(next_block(&chain, &owner, vec![]));
@@ -250,5 +255,107 @@ fn a_second_copy_in_the_same_block_leaves_no_registration() {
         Err(BlockchainError::StaleRegistration { .. })
     ));
     assert!(chain.state.node_registry.is_empty());
-    assert!(chain.consensus.validators().is_empty());
+    assert_eq!(chain.consensus.validators(), &[0]);
+}
+
+#[test]
+fn an_offline_relay_never_takes_a_turn_without_a_grant() {
+    let owner = key();
+    let stranger = key();
+    let mut chain = registered(&owner);
+    chain
+        .add_transaction(registration(&stranger, OnionNode::new_classical(1), 1))
+        .unwrap();
+    chain.produce_block(&owner, 0).unwrap();
+    assert!(chain.state.get_verifying_key(1).is_some());
+    assert_eq!(chain.consensus.validators(), &[0]);
+    assert!(!chain.is_my_turn(1));
+    assert!(matches!(
+        chain.produce_block(&stranger, 1),
+        Err(BlockchainError::WrongValidator { .. })
+    ));
+
+    // Height 3 would have been the stranger's first turn under automatic admission.
+    let mut block = Block::new(
+        chain.height(),
+        chain.tip_hash(),
+        vec![],
+        1002,
+        1,
+        &stranger.verifying_key(),
+    );
+    block.sign(&stranger).unwrap();
+    let mut history = chain.blocks.clone();
+    history.push(block.clone());
+    assert!(matches!(
+        chain.receive_block(block),
+        Err(BlockchainError::WrongValidator { .. })
+    ));
+    let mut replica = follower(&chain);
+    assert!(matches!(
+        replica.sync_chain(history),
+        Err(BlockchainError::WrongValidator { .. })
+    ));
+    assert_eq!(replica.height(), 1);
+    for _ in 0..5 {
+        chain.produce_block(&owner, 0).unwrap();
+    }
+    replica.sync_chain(chain.blocks).unwrap();
+    assert_eq!(replica.height(), 8);
+    assert_eq!(replica.consensus.validators(), &[0]);
+}
+
+#[test]
+fn validator_grant_requires_genesis_and_the_registered_signing_key() {
+    let owner = key();
+    let relay = key();
+    let pin = relay.verifying_key().fingerprint();
+    let mut chain = registered(&owner);
+    assert!(chain.grant_validator(&owner, 1, pin).is_err());
+    chain
+        .add_transaction(registration(&relay, OnionNode::new_classical(1), 1))
+        .unwrap();
+    chain.produce_block(&owner, 0).unwrap();
+    assert!(chain.grant_validator(&relay, 1, pin).is_err());
+    assert!(chain.grant_validator(&owner, 1, [0; 32]).is_err());
+    assert_eq!(chain.grant_validator(&owner, 1, pin).unwrap(), 1);
+    let grant = chain.pending_txs[0].clone();
+    assert!(chain.add_transaction(grant.clone()).is_err());
+    assert!(!chain.is_my_turn(1));
+
+    for (signer, network) in [(&relay, chain.blocks[0].hash()), (&owner, [7; 32])] {
+        let mut invalid = grant.clone();
+        let Transaction::GrantValidator(g) = &mut invalid else {
+            unreachable!()
+        };
+        g.signature = signer.sign(&g.signable_bytes(&network)).unwrap().to_bytes();
+        let block = next_block(&chain, &owner, vec![invalid]);
+        let mut history = chain.blocks.clone();
+        history.push(block.clone());
+        assert!(chain.receive_block(block).is_err());
+        assert!(follower(&chain).sync_chain(history).is_err());
+        assert_eq!(chain.consensus.validators(), &[0]);
+    }
+    let mut replica = follower(&chain);
+    replica.sync_chain(chain.blocks.clone()).unwrap();
+    replica
+        .receive_block(chain.produce_block(&owner, 0).unwrap())
+        .unwrap();
+    assert_eq!(replica.consensus.validators(), &[0, 1]);
+    assert!(chain.add_transaction(grant.clone()).is_err());
+    assert!(chain
+        .receive_block(next_block(&chain, &owner, vec![grant]))
+        .is_err());
+    chain
+        .add_transaction(registration(&relay, OnionNode::new_hybrid(1).unwrap(), 2))
+        .unwrap();
+    replica
+        .receive_block(chain.produce_block(&owner, 0).unwrap())
+        .unwrap();
+    assert!(replica.is_my_turn(1));
+    assert!(chain.produce_block(&owner, 1).is_err());
+    replica
+        .receive_block(chain.produce_block(&relay, 1).unwrap())
+        .unwrap();
+    assert_eq!(replica.tip_hash(), chain.tip_hash());
 }

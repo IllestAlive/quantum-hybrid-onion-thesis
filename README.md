@@ -36,6 +36,7 @@ In the [seven-hop comparison](#exit-placement), changing just the exit brought p
 | Record | Contents | Authentication |
 | --- | --- | --- |
 | Relay registration | Identity, address, role and public keys | Both identity signatures, with continuity checks on updates |
+| Validator grant | Relay ID, signing key fingerprint, sequence and timestamp | Genesis signer’s hybrid signature bound to this network |
 | Optional circuit record | Ordered relay IDs, creator and post-quantum hop count | Both signatures from the registered creator |
 | Optional message record | Content hash, circuit ID, sender ID and timestamp | No individual sender signature |
 
@@ -76,17 +77,20 @@ Critical uses ML-KEM at every node. The all-hybrid profile evaluated below runs 
 
 ## Exit placement
 
-I compared three seven-hop circuits. The first two differ at exactly one position, the exit.
+The selective and exit-hardened circuits differ only at the exit. The table also includes an all-classical baseline and an all-hybrid route.
 
 ![The selective route uses ML-KEM at positions 3 and 6. The exit-hardened route adds position 7. The all-hybrid route uses both mechanisms at every hop. The corresponding onions are 2,619, 3,677 and 8,133 bytes.](figures/profiles.png)
 
 | Profile | Onion size | Route time | 95% confidence interval |
 | --- | ---: | ---: | ---: |
+| All-classical | 503 B | 405.7 µs | 400.7–412.1 µs |
 | Selective | 2,619 B | 483.1 µs | 480.5–486.5 µs |
 | Exit-hardened | 3,677 B | 543.8 µs | 542.7–545.1 µs |
 | All-hybrid | 8,133 B | 1,009.3 µs | 1,000.7–1,022.6 µs |
 
 **Changing the exit added 1,058 bytes and about 61 µs of processing.** Using both mechanisms at every hop more than doubled the processing time of the selective route.
+
+I measured the 503-byte baseline with `generate_circuit_nodes(7, 0)` and the same 41-byte message. To reproduce it, run the [demo](#try-a-seven-hop-circuit) with `--pqc-interval 0` in place of `--profile exit-hardened`.
 
 The columns come from two experiments. I measured binary onion sizes with a 41-byte message in the demonstration and timed wrapping and peeling a 256-byte payload in process with Criterion. The sizes exclude network addresses and transport framing. The timings exclude TCP.
 
@@ -131,9 +135,22 @@ The thesis considers an observer who records traffic at one point today and may 
 
 **Future work** includes introducing short-lived relay keys and measuring the network across geographically separated hosts.
 
+### Security fixes
+
+A code review of the prototype found four issues. These fixes apply to the public implementation after the thesis measurements.
+
+| Finding | Fix |
+| --- | --- |
+| Forged registrations could enter through a block or sync | Verify every registration and the scheduled block signer before committing state. |
+| Replaying an older registration could restore obsolete keys | Require a strictly increasing signed sequence per relay. |
+| Anyone could send unsigned policy commands | Require signed and replay-protected policy changes from the genesis signer. |
+| Registering a relay automatically granted it a PoA turn | Require a separate, signed validator grant for each additional proposer. |
+
 ### Ledger and network checks in the current code
 
-The measurements above describe the original thesis prototype. The checks below describe the current implementation, including changes made after the thesis evaluation.
+Anyone can register an unused relay ID. Only the genesis signer (node 0 in the CLI) can produce blocks initially. To add a validator, the operator signs a grant for a registered relay ID and the SHA-256 fingerprint of its hybrid signing key. The grant is bound to this genesis and carries a strictly increasing sequence shared across grants. It takes effect after its block commits. Changing a relay’s onion keys leaves its signing identity and permissions intact.
+
+A relay that goes offline can interrupt a route through it. Only an offline **authorized validator** can stall the rotation at its turn. This prototype has no timeout-based replacement or grant revocation.
 
 - **Block acceptance.** Local production, peer delivery and chain sync use the [same validation path](src/blockchain/chain.rs). Each block must match the scheduled validator and its previously trusted key. The ledger verifies registrations and circuit signatures in order before committing any changes. A failed sync leaves the previous chain intact.
 - **Registration order.** Every relay signs a positive `sequence` with its keys. The local counter starts at 1 and includes pending updates. Older or repeated values are rejected. An operator can still change the relay back to a previous mode with a fresh signed update.
@@ -191,6 +208,18 @@ BIN=./target/release/quantum-hybrid-onion
 ```
 
 The acknowledgement confirms that the seed accepted the command. Allow time for the signed relay updates to enter a block. Stop each node with Ctrl+C and use a fresh socket directory for the next run.
+
+### Admit an additional validator
+
+Wait for relay 1 to register. Get its `Signing key SHA-256` value from the relay’s own console over a trusted channel. Use the seed’s local socket to authorize that exact key. Each fresh run generates new keys.
+
+```sh
+KEY_HASH='<relay 1 signing key fingerprint>'
+"$BIN" grant-validator --admin-socket "$SOCKET" --node-id 1 --key-hash "$KEY_HASH"
+"$BIN" dashboard --connect 127.0.0.1:9000 --genesis-hash "$PIN"
+```
+
+The command queues a grant. Once the dashboard shows two validators, nodes 0 and 1 take turns. Leave the grant out to keep one proposer.
 
 ### Automated checks
 

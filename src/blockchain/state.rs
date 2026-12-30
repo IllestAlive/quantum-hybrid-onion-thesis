@@ -87,10 +87,18 @@ impl From<&RegisteredNode> for RegisteredNodeInfo {
     }
 }
 
+#[derive(Clone)]
+struct Bootstrap {
+    id: NodeId,
+    key: Vec<u8>,
+    hash: [u8; 32],
+}
+
 /// In-memory blockchain state derived from applied transactions.
 #[derive(Clone)]
 pub struct ChainState {
-    bootstrap: Option<(NodeId, Vec<u8>)>,
+    bootstrap: Option<Bootstrap>,
+    pub(super) grant_sequence: u64,
     /// Registered nodes: node_id -> RegisteredNode
     pub node_registry: HashMap<NodeId, RegisteredNode>,
     /// Anchored circuits: circuit_id -> AnchorCircuitTx
@@ -108,6 +116,7 @@ impl ChainState {
     pub fn new() -> Self {
         Self {
             bootstrap: None,
+            grant_sequence: 0,
             node_registry: HashMap::new(),
             circuit_registry: HashMap::new(),
             message_log: HashMap::new(),
@@ -116,9 +125,9 @@ impl ChainState {
         }
     }
 
-    pub(super) fn with_bootstrap(id: NodeId, key: Vec<u8>) -> Self {
+    pub(super) fn with_bootstrap(id: NodeId, key: Vec<u8>, hash: [u8; 32]) -> Self {
         Self {
-            bootstrap: Some((id, key)),
+            bootstrap: Some(Bootstrap { id, key, hash }),
             ..Self::new()
         }
     }
@@ -134,8 +143,8 @@ impl ChainState {
             None => self
                 .bootstrap
                 .as_ref()
-                .filter(|(id, _)| *id == reg.node_id)
-                .map(|(_, key)| key.clone()),
+                .filter(|seed| seed.id == reg.node_id)
+                .map(|seed| seed.key.clone()),
         };
         if expected.is_some_and(|key| key != reg.verifying_key) {
             return Err(BlockchainError::InvalidTransaction(format!(
@@ -150,6 +159,27 @@ impl ChainState {
     pub fn validate_tx(&self, tx: &Transaction) -> BlockchainResult<()> {
         match tx {
             Transaction::RegisterNode(reg) => self.validate_registration(reg),
+            Transaction::GrantValidator(grant) => {
+                let seed = self
+                    .bootstrap
+                    .as_ref()
+                    .ok_or_else(|| BlockchainError::StateError("Missing genesis".into()))?;
+                if grant.sequence <= self.grant_sequence {
+                    return Err(BlockchainError::InvalidTransaction(
+                        "Stale validator grant".into(),
+                    ));
+                }
+                let node = self
+                    .node_registry
+                    .get(&grant.node_id)
+                    .ok_or(BlockchainError::UnknownNode(grant.node_id))?;
+                if node.info.verifying_key_hash.as_deref() != Some(&grant.key_hash) {
+                    return Err(BlockchainError::InvalidTransaction(
+                        "Validator signing key fingerprint mismatch".into(),
+                    ));
+                }
+                grant.verify(&seed.hash, &seed.key)
+            }
             Transaction::AnchorCircuit(anchor) => {
                 // All referenced nodes must be registered
                 for &node_id in &anchor.node_ids {
@@ -182,6 +212,7 @@ impl ChainState {
         // A peer's block may be the first time we see this transaction.
         self.validate_tx(tx)?;
         match tx {
+            Transaction::GrantValidator(grant) => self.grant_sequence = grant.sequence,
             Transaction::RegisterNode(reg) => {
                 let vk = HybridVerifyingKey::from_bytes(&reg.verifying_key)
                     .map_err(|e| BlockchainError::InvalidTransaction(format!("Invalid VK: {e}")))?;

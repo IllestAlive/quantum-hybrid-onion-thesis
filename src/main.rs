@@ -18,7 +18,7 @@ use quantum_hybrid_onion::DEFAULT_PQC_INTERVAL;
 fn parse_pin(input: &str) -> Result<[u8; 32], String> {
     let mut bytes = [0; 32];
     hex::decode_to_slice(input, &mut bytes)
-        .map_err(|_| "Expected 64 hex digits for the genesis hash".to_string())?;
+        .map_err(|_| "Expected a 64-digit hexadecimal SHA-256 fingerprint".to_string())?;
     Ok(bytes)
 }
 
@@ -137,6 +137,18 @@ enum Commands {
         tx_hash: String,
     },
 
+    /// Authorize a registered relay's signing key for PoA
+    #[cfg(unix)]
+    GrantValidator {
+        #[arg(long)]
+        admin_socket: std::path::PathBuf,
+        #[arg(long)]
+        node_id: u64,
+        /// SHA-256 fingerprint from the relay's local console
+        #[arg(long, value_parser = parse_pin)]
+        key_hash: [u8; 32],
+    },
+
     /// Set the dynamic threat level
     #[cfg(unix)]
     SetThreatLevel {
@@ -199,6 +211,25 @@ fn main() {
             tx_hash,
             genesis_hash,
         } => cmd_verify_circuit(&connect, &tx_hash, genesis_hash),
+        #[cfg(unix)]
+        Commands::GrantValidator {
+            admin_socket,
+            node_id,
+            key_hash,
+        } => {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            match rt.block_on(quantum_hybrid_onion::network::admin::grant_validator(
+                &admin_socket,
+                node_id,
+                key_hash,
+            )) {
+                Ok(seq) => println!("Queued validator grant for node {node_id} at sequence {seq}"),
+                Err(e) => {
+                    eprintln!("Failed to grant validator: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         #[cfg(unix)]
         Commands::SetThreatLevel {
             admin_socket,

@@ -30,6 +30,23 @@ fn check_peer(stream: &UnixStream, uid: u32) -> io::Result<()> {
     Ok(())
 }
 
+const GRANT_VALIDATOR: u8 = 5;
+
+pub async fn grant_validator(path: &Path, node_id: u64, key_hash: [u8; 32]) -> io::Result<u64> {
+    let mut stream = UnixStream::connect(path).await?;
+    check_peer(&stream, local_uid()?)?;
+    stream.write_u8(GRANT_VALIDATOR).await?;
+    stream.write_u64(node_id).await?;
+    stream.write_all(&key_hash).await?;
+    match stream.read_u64().await? {
+        0 => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Grant rejected. Check the registered signing key and validator list.",
+        )),
+        sequence => Ok(sequence),
+    }
+}
+
 pub async fn submit(path: &Path, level: ThreatLevel) -> io::Result<u64> {
     let mut stream = UnixStream::connect(path).await?;
     check_peer(&stream, local_uid()?)?;
@@ -67,6 +84,27 @@ pub(super) fn serve(
                 continue;
             }
             let level = match stream.read_u8().await {
+                Ok(GRANT_VALIDATOR) => {
+                    let Ok(node_id) = stream.read_u64().await else {
+                        continue;
+                    };
+                    let mut hash = [0; 32];
+                    if stream.read_exact(&mut hash).await.is_err() {
+                        continue;
+                    }
+                    let result = state
+                        .lock()
+                        .await
+                        .blockchain
+                        .grant_validator(&key, node_id, hash);
+                    // Zero is reserved for rejection. A positive reply means queued.
+                    let sequence = result.unwrap_or_else(|e| {
+                        log::warn!("Rejected validator grant: {e}");
+                        0
+                    });
+                    let _ = stream.write_u64(sequence).await;
+                    continue;
+                }
                 Ok(1) => ThreatLevel::Low,
                 Ok(2) => ThreatLevel::Medium,
                 Ok(3) => ThreatLevel::High,

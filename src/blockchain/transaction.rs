@@ -1,12 +1,13 @@
 //! Transaction types for the quantum-resilient blockchain.
 //!
-//! Three transaction types form the core state transitions:
+//! Four transaction types form the core state transitions:
 //!
 //! - **RegisterNode**: A node joins the network, publishing its public keys
+//! - **GrantValidator**: The genesis signer admits a registered relay to PoA
 //! - **AnchorCircuit**: An onion circuit is recorded for audit purposes
 //! - **SendMessage**: A message hash is anchored (never the plaintext)
 //!
-//! Registrations and circuit anchors carry hybrid signatures. Message records
+//! Registrations, grants and circuit anchors carry hybrid signatures. Message records
 //! have no sender signature. Transaction hashes use SHA-256 over their JSON
 //! serialization for Merkle tree inclusion.
 
@@ -29,6 +30,39 @@ pub enum Transaction {
     AnchorCircuit(AnchorCircuitTx),
     /// A message hash is recorded (plaintext is never stored on-chain).
     SendMessage(SendMessageTx),
+    GrantValidator(ValidatorGrantTx),
+}
+
+/// The operator pins the long-lived signing identity for this run. Onion
+/// encryption keys can change with policy without affecting the rotation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ValidatorGrantTx {
+    pub node_id: NodeId,
+    pub key_hash: [u8; 32],
+    pub sequence: u64,
+    pub timestamp: i64,
+    pub signature: Vec<u8>,
+}
+
+impl ValidatorGrantTx {
+    pub fn signable_bytes(&self, genesis: &[u8; 32]) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "qho/validator-grant/v1",
+            genesis,
+            self.node_id,
+            self.key_hash,
+            self.sequence,
+            self.timestamp,
+        ))
+        .expect("fixed grant fields")
+    }
+
+    pub(super) fn verify(&self, genesis: &[u8; 32], key: &[u8]) -> BlockchainResult<()> {
+        let vk = HybridVerifyingKey::from_bytes(key)?;
+        let sig = HybridSignature::from_bytes(&self.signature)?;
+        hybrid_verify(&self.signable_bytes(genesis), &sig, &vk)?;
+        Ok(())
+    }
 }
 
 /// Node registration transaction.
@@ -113,6 +147,7 @@ impl Transaction {
             Transaction::RegisterNode(tx) => tx.timestamp,
             Transaction::AnchorCircuit(tx) => tx.timestamp,
             Transaction::SendMessage(tx) => tx.timestamp,
+            Transaction::GrantValidator(tx) => tx.timestamp,
         }
     }
 }

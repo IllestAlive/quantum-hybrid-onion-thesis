@@ -47,6 +47,7 @@ class NodeProc:
         self.node_id = node_id
         self.proc = subprocess.Popen(
             args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        self.key_hash = None
         self.pin = pin
         self.ready = threading.Event()
         self.stdout_thread = threading.Thread(target=self._stdout, daemon=True)
@@ -59,6 +60,9 @@ class NodeProc:
     def _stdout(self):
         # The pin comes from the process we spawned, never from a TCP reply.
         for raw in self.proc.stdout:
+            key = re.fullmatch(rb"Signing key SHA-256: ([0-9a-f]{64})", raw.strip())
+            if key:
+                self.key_hash = key.group(1).decode("ascii")
             match = re.fullmatch(rb"Genesis SHA-256: ([0-9a-f]{64})", raw.strip())
             if match:
                 self.pin = match.group(1).decode("ascii")
@@ -95,10 +99,11 @@ def count_nodes(port, pin):
     result = subprocess.run(
         [BIN, "dashboard", "--connect", f"127.0.0.1:{port}", "--genesis-hash", pin],
         capture_output=True, text=True, timeout=5, check=True)
-    match = re.search(r"(\d+) validators", result.stdout)
+    # A relay can forward traffic without ever taking a PoA turn.
+    match = re.search(r"(\d+)\s+classical,\s+(\d+)\s+PQC", result.stdout)
     if not match:
-        raise ValueError("Missing validator count in signed dashboard response")
-    return int(match.group(1))
+        raise ValueError("Missing relay counts in signed dashboard response")
+    return sum(map(int, match.groups()))
 
 
 def main():

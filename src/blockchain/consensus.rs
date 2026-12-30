@@ -29,9 +29,8 @@ impl PoAConsensus {
 
     /// Add a validator to the rotation.
     ///
-    /// Called when a `RegisterNode` transaction is processed.
-    /// Each registered node becomes a validator in PoA.
-    pub fn add_validator(&mut self, node_id: NodeId) {
+    /// Only called for genesis and verified grants.
+    pub(super) fn add_validator(&mut self, node_id: NodeId) {
         if !self.validators.contains(&node_id) {
             self.validators.push(node_id);
             log::info!(

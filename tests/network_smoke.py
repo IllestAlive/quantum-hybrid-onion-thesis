@@ -88,6 +88,26 @@ class NetworkSmoke(unittest.TestCase):
         policy("medium", 3)
         delivered(third, "after-restore", 1)
 
+        def height(validators):
+            status = self.cli("dashboard", *endpoint).stdout
+            match = re.search(r"Block #(\d+)\s+\|\s+(\d+) validators?", status)
+            self.assertIsNotNone(match, status)
+            return int(match[1]) if int(match[2]) == validators else 0
+
+        # The last relay can go offline without blocking the other two.
+        third.proc.terminate()
+        third.proc.wait(timeout=5)
+        before = height(1)
+        self.assertGreater(before, 0)
+        self.wait_for(lambda: height(1) >= before + 3)
+        grant = ["grant-validator", "--admin-socket", path, "--node-id", "1", "--key-hash"]
+        self.cli(*grant, wrong_pin, ok=False)
+        self.assertIsNotNone(second.key_hash)
+        self.assertIn("sequence 1", self.cli(*grant, second.key_hash).stdout)
+        self.wait_for(lambda: height(2) > 0)
+        before = height(2)
+        self.wait_for(lambda: height(2) >= before + 4)
+
 
 if __name__ == "__main__":
     unittest.main()

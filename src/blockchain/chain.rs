@@ -19,7 +19,7 @@ use crate::blockchain::block::{Block, BlockHash};
 use crate::blockchain::consensus::PoAConsensus;
 use crate::blockchain::merkle::{MerkleProof, MerkleTree};
 use crate::blockchain::state::ChainState;
-use crate::blockchain::transaction::{RegisterNodeTx, Transaction};
+use crate::blockchain::transaction::{RegisterNodeTx, Transaction, ValidatorGrantTx};
 use crate::crypto::hybrid_sig::HybridSigningKey;
 use crate::error::{BlockchainError, BlockchainResult};
 use crate::onion::node::NodeId;
@@ -60,11 +60,14 @@ impl Blockchain {
         let state = ChainState::with_bootstrap(
             genesis.header.validator_id,
             genesis.header.validator_vk.clone(),
+            genesis.hash(),
         );
+        let mut consensus = PoAConsensus::new();
+        consensus.add_validator(genesis.header.validator_id);
         Ok(Self {
             blocks: vec![genesis],
             state,
-            consensus: PoAConsensus::new(),
+            consensus,
             pending_txs: Vec::new(),
         })
     }
@@ -88,8 +91,55 @@ impl Blockchain {
         })
     }
 
+    fn last_grant_sequence(&self) -> u64 {
+        self.pending_txs
+            .iter()
+            .rev()
+            .find_map(|tx| match tx {
+                Transaction::GrantValidator(g) => Some(g.sequence),
+                _ => None,
+            })
+            .unwrap_or(self.state.grant_sequence)
+    }
+
+    /// Queue an operator-approved identity. The new turn only exists after commit.
+    pub fn grant_validator(
+        &mut self,
+        signer: &HybridSigningKey,
+        node_id: NodeId,
+        key_hash: [u8; 32],
+    ) -> BlockchainResult<u64> {
+        let sequence = self.last_grant_sequence().checked_add(1).ok_or_else(|| {
+            BlockchainError::StateError("Validator grant sequence exhausted".into())
+        })?;
+        let mut grant = ValidatorGrantTx {
+            node_id,
+            key_hash,
+            sequence,
+            timestamp: chrono::Utc::now().timestamp_millis(),
+            signature: vec![],
+        };
+        grant.signature = signer
+            .sign(&grant.signable_bytes(&self.blocks[0].hash()))?
+            .to_bytes();
+        self.add_transaction(Transaction::GrantValidator(grant))?;
+        Ok(sequence)
+    }
+
     pub fn add_transaction(&mut self, tx: Transaction) -> BlockchainResult<()> {
         self.state.validate_tx(&tx)?;
+        if let Transaction::GrantValidator(grant) = &tx {
+            if grant.sequence <= self.last_grant_sequence()
+                || self.consensus.validators().contains(&grant.node_id)
+                || self.pending_txs.iter().any(
+                    |t| matches!(t, Transaction::GrantValidator(g) if g.node_id == grant.node_id),
+                )
+            {
+                return Err(BlockchainError::InvalidTransaction(
+                    "Duplicate or stale validator grant".into(),
+                ));
+            }
+        }
         if let Transaction::RegisterNode(reg) = &tx {
             if let Some(previous) = self.pending_registration(reg.node_id) {
                 reg.check_sequence(previous.sequence)?;
@@ -164,14 +214,14 @@ impl Blockchain {
             let genesis = &self.blocks[0].header;
             let expected = consensus
                 .validator_for_block(number)
-                .unwrap_or(genesis.validator_id);
+                .ok_or(BlockchainError::NoValidators)?;
             if header.validator_id != expected {
                 return Err(BlockchainError::WrongValidator {
                     expected,
                     actual: header.validator_id,
                 });
             }
-            let authorized = if consensus.validator_count() == 0 {
+            let authorized = if expected == genesis.validator_id {
                 header.validator_vk == genesis.validator_vk
             } else {
                 let key = state
@@ -187,8 +237,13 @@ impl Blockchain {
             block.validate(&prev_hash)?;
             for tx in &block.transactions {
                 state.apply_tx(tx, number)?;
-                if let Transaction::RegisterNode(reg) = tx {
-                    consensus.add_validator(reg.node_id);
+                if let Transaction::GrantValidator(grant) = tx {
+                    if consensus.validators().contains(&grant.node_id) {
+                        return Err(BlockchainError::InvalidTransaction(
+                            "Already a validator".into(),
+                        ));
+                    }
+                    consensus.add_validator(grant.node_id);
                 }
             }
             prev_hash = block.hash();
@@ -224,9 +279,6 @@ impl Blockchain {
 
     /// Check if it's a given validator's turn to produce the next block.
     pub fn is_my_turn(&self, node_id: NodeId) -> bool {
-        if self.consensus.validator_count() == 0 {
-            return node_id == self.blocks[0].header.validator_id;
-        }
         self.consensus.is_valid_proposer(self.height(), node_id)
     }
 
@@ -293,10 +345,14 @@ mod tests {
         assert_eq!(block1.header.block_number, 1);
         assert_eq!(block1.transactions.len(), 3);
         assert_eq!(chain.state.node_registry.len(), 3);
+        assert_eq!(chain.consensus.validators(), &[0]);
+        for id in 1..3 {
+            chain
+                .grant_validator(&sk, id, sk.verifying_key().fingerprint())
+                .unwrap();
+        }
+        let block2 = chain.produce_block(&sk, 0).unwrap();
         assert_eq!(chain.consensus.validator_count(), 3);
-
-        // Block 2: validator 1's turn (round-robin: 2 % 3 = 2 → node 2)
-        let block2 = chain.produce_block(&sk, 2).unwrap();
         assert_eq!(block2.header.block_number, 2);
     }
 
@@ -305,12 +361,11 @@ mod tests {
         let sk = HybridSigningKey::generate().unwrap();
         let mut chain = Blockchain::new(&sk, 0).unwrap();
 
-        // Register 2 validators
+        // Register two relays. Only genesis may propose.
         chain.add_transaction(make_register_tx(&sk, 0)).unwrap();
         chain.add_transaction(make_register_tx(&sk, 1)).unwrap();
-        chain.produce_block(&sk, 0).unwrap(); // block 1, any validator OK (bootstrap)
+        chain.produce_block(&sk, 0).unwrap();
 
-        // Block 2: validator_for_block(2) = validators[2 % 2] = validators[0] = 0
         let result = chain.produce_block(&sk, 1); // wrong validator
         assert!(result.is_err());
     }
@@ -375,8 +430,7 @@ mod tests {
             .unwrap();
 
         // Produce block 2 so the circuit is applied to state
-        // Block 2: validators[2%3] = validator 2
-        chain.produce_block(&sk, 2).unwrap();
+        chain.produce_block(&sk, 0).unwrap();
 
         // Send a message (circuit now exists in state)
         chain
@@ -388,7 +442,6 @@ mod tests {
             }))
             .unwrap();
 
-        // Block 3: validators[3%3] = validator 0
         chain.produce_block(&sk, 0).unwrap();
 
         assert_eq!(chain.state.circuit_registry.len(), 1);
@@ -429,10 +482,16 @@ mod tests {
         chain.produce_block(&sk, 0).unwrap(); // block 1
 
         assert_eq!(chain.state.node_registry.len(), 7);
+        for id in 1..7 {
+            chain
+                .grant_validator(&sk, id, sk.verifying_key().fingerprint())
+                .unwrap();
+        }
+        chain.produce_block(&sk, 0).unwrap();
         assert_eq!(chain.consensus.validator_count(), 7);
 
         // Produce 7 blocks (full rotation)
-        for block_num in 2..9u64 {
+        for block_num in 3..10u64 {
             let validator = chain
                 .consensus
                 .validator_for_block(block_num)
@@ -440,7 +499,7 @@ mod tests {
             chain.produce_block(&sk, validator).unwrap();
         }
 
-        assert_eq!(chain.height(), 9);
+        assert_eq!(chain.height(), 10);
 
         // Verify all blocks
         for i in 1..chain.blocks.len() {

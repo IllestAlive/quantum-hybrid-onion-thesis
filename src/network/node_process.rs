@@ -248,6 +248,11 @@ pub async fn run_node(mut config: NodeConfig) -> Result<(), Box<dyn std::error::
     }
     if config.node_id == 0 {
         println!("Genesis SHA-256: {}", hex::encode(pin));
+    } else {
+        println!(
+            "Signing key SHA-256: {}",
+            hex::encode(signing_key.verifying_key().fingerprint())
+        );
     }
     log::info!(
         "Node {} listening on {}",

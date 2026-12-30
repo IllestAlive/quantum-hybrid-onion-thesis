@@ -125,6 +125,11 @@ impl HybridSignature {
 }
 
 impl HybridVerifyingKey {
+    pub fn fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(self.to_bytes()).into()
+    }
+
     /// Serialize the hybrid verifying key to bytes.
     ///
     /// Format: `[pqc_pk_len: 2B big-endian] [pqc_pk] [ecdsa_pk]`
